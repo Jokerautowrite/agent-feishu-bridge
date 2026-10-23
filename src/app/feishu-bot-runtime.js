@@ -136,6 +136,7 @@ class FeishuBotRuntime {
     this.deliveryReceipts = new DeliveryReceiptHook({
       cliPath: config.deliveryLedgerCli,
       ledgerPath: config.deliveryLedgerPath,
+      namespace: config.deliveryLedgerNamespace,
     });
     this.staleTurnWatchdog = null;
     this.runtimeKeepalive = null;
@@ -754,25 +755,47 @@ class FeishuBotRuntime {
 async function handleInboundFeishuMessage(runtime, data) {
   const messageId = String(data?.message?.message_id || "").trim();
   const logMessageId = shortLogId(messageId || data?.header?.event_id);
+  let ledgerClaimed = false;
   console.log(`[codex-im] inbound stage=received message=${logMessageId}`);
   try {
     const ledgerClaim = await runtime.deliveryReceipts.claimInbound(data);
+    ledgerClaimed = true;
     if (ledgerClaim.duplicate) {
       console.warn(`[codex-im] inbound stage=duplicate_ledger message=${logMessageId}`);
       return;
     }
     if (!claimInboundMessage(runtime.recentInboundMessageIds, messageId)) {
       console.warn(`[codex-im] inbound stage=duplicate_memory message=${logMessageId}`);
+      await runtime.deliveryReceipts?.recordSuppressed?.({
+        inboundMessageId: messageId,
+        reason: "duplicate-memory",
+      });
       return;
     }
 
     console.log(`[codex-im] inbound stage=dispatch_started message=${logMessageId}`);
     const result = await appDispatcher.onFeishuTextEvent(runtime, data);
     console.log(`[codex-im] inbound stage=dispatch_completed message=${logMessageId}`);
+    // dispatch 返回时只代表消息已被受理；真正起 turn 的路径会登记 run。
+    // 没起 turn 的（群聊忽略、命令、欢迎卡等）按 suppressed 收口，
+    // 否则账本会留下永远不会终结的 pending。
+    if (!runtime.deliveryReceipts.hasTurnStarted?.(messageId)) {
+      await runtime.deliveryReceipts.recordSuppressed?.({
+        inboundMessageId: messageId,
+        reason: "no-turn",
+      });
+      console.log(`[codex-im] inbound stage=ledger_suppressed message=${logMessageId}`);
+    }
     return result;
   } catch (error) {
     runtime.recentInboundMessageIds.delete(messageId);
     console.error(`[codex-im] inbound stage=dispatch_failed message=${logMessageId} error=${error.message}`);
+    if (ledgerClaimed) {
+      await runtime.deliveryReceipts?.recordGenerationFailure?.({
+        inboundMessageId: messageId,
+        failureClass: "dispatch",
+      });
+    }
     const chatId = String(data?.message?.chat_id || "").trim();
     if (!chatId || typeof runtime.sendInfoCardMessage !== "function") {
       return;

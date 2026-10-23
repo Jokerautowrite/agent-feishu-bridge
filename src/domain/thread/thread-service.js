@@ -76,6 +76,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     runtime.setThreadBindingKey(createdThreadId, bindingKey);
     runtime.setThreadWorkspaceRoot(createdThreadId, workspaceRoot);
     return createdThreadId;
@@ -92,6 +93,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     console.log(`[codex-im] turn/start ok workspace=${workspaceRoot} thread=${threadId}`);
     runtime.setThreadBindingKey(threadId, bindingKey);
     runtime.setThreadWorkspaceRoot(threadId, workspaceRoot);
@@ -119,6 +121,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     runtime.setThreadBindingKey(recreatedThreadId, bindingKey);
     runtime.setThreadWorkspaceRoot(recreatedThreadId, workspaceRoot);
     return recreatedThreadId;

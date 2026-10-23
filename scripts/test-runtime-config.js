@@ -6,6 +6,7 @@ const keys = [
   "AGENT_BRIDGE_CODEX_TURN_START_TIMEOUT_MS", "CODEX_IM_CODEX_TURN_START_TIMEOUT_MS",
   "AGENT_BRIDGE_ATTACHMENT_EXPORT_DIR", "CODEX_IM_ATTACHMENT_EXPORT_DIR",
   "AGENT_BRIDGE_GROUP_SENDER_ALLOWLIST", "CODEX_IM_GROUP_SENDER_ALLOWLIST",
+  "AGENT_BRIDGE_DELIVERY_LEDGER_NAMESPACE", "CODEX_IM_DELIVERY_LEDGER_NAMESPACE",
 ];
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 try {
@@ -38,6 +39,15 @@ try {
     readConfig().groupSenderAllowlists,
     { oc_a: ["ou_1", "ou_2"], oc_b: ["ou_3"] },
     "new env prefix wins over legacy prefix"
+  );
+  assert.strictEqual(readConfig().deliveryLedgerNamespace, "");
+  process.env.AGENT_BRIDGE_DELIVERY_LEDGER_NAMESPACE = "claude";
+  assert.strictEqual(readConfig().deliveryLedgerNamespace, "claude");
+  process.env.CODEX_IM_DELIVERY_LEDGER_NAMESPACE = "legacy";
+  assert.strictEqual(
+    readConfig().deliveryLedgerNamespace,
+    "claude",
+    "new ledger namespace prefix wins over legacy prefix"
   );
 } finally {
   for (const [key, value] of Object.entries(previous)) {

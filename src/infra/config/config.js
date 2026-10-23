@@ -117,6 +117,7 @@ function readConfig() {
     ),
     deliveryLedgerCli: readEnv("CODEX_IM_DELIVERY_LEDGER_CLI"),
     deliveryLedgerPath: readEnv("AGENT_HUB_DELIVERY_LEDGER"),
+    deliveryLedgerNamespace: readEnv("CODEX_IM_DELIVERY_LEDGER_NAMESPACE"),
     attachmentsDir: readEnv("CODEX_IM_ATTACHMENTS_DIR")
       || path.join(os.homedir(), ".codex-feishu-bridge", "attachments"),
     attachmentExportDir: readEnv("CODEX_IM_ATTACHMENT_EXPORT_DIR"),

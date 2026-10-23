@@ -477,6 +477,8 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
 
   try {
     await submission;
+    // 引导已送进当前 turn（不会新起 turn），此时才登记，避免失败也留 pending。
+    runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
   } catch (error) {
     // socket 生命周期错误（app-server 重启瞬间）→ 等重连后重试一次。
     if (isSocketLifecycleError(error)) {
@@ -490,6 +492,7 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
           attachments: normalized.attachments || [],
           clientUserMessageId: normalized.messageId,
         });
+        runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
         await runtime.sendInfoCardMessage({
           chatId: normalized.chatId,
           replyToMessageId: normalized.messageId,

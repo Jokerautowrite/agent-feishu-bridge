@@ -36,6 +36,10 @@ async function main() {
   assert.ok(calls[0].args.includes("append"));
   assert.ok(calls[1].args.includes("transition"));
   assert.deepStrictEqual(buildReceiptIds("message-raw"), buildReceiptIds("message-raw"));
+  assert.strictEqual(buildReceiptIds("message-raw", "codex").runId.startsWith("codex-run-"), true);
+  assert.strictEqual(buildReceiptIds("message-raw", "claude").runId.startsWith("claude-run-"), true);
+  assert.strictEqual(buildReceiptIds("message-raw", "").runId, buildReceiptIds("message-raw").runId);
+  assert.strictEqual(buildReceiptIds("message-raw", "Invalid Namespace").runId.startsWith("codex-run-"), true);
 
   const duplicateHook = new DeliveryReceiptHook({
     cliPath: "/test/ledger",
@@ -81,6 +85,29 @@ async function main() {
   }), true);
   assert.ok(terminalCalls[1].includes("skipped"));
   assert.ok(terminalCalls[1].includes("suppressed"));
+  assert.strictEqual(await terminalHook.recordSuppressed({
+    inboundMessageId: "ignored-message",
+    reason: "no-turn",
+  }), true);
+  assert.ok(terminalCalls[2].includes("suppressed-no-turn"));
+
+  const claudeCalls = [];
+  const claudeHook = new DeliveryReceiptHook({
+    cliPath: "/test/ledger",
+    ledgerPath: "/test/ledger.sqlite3",
+    namespace: "claude",
+    exec: async (_command, args) => claudeCalls.push(args),
+  });
+  assert.deepStrictEqual(await claudeHook.claimInbound({
+    message: { message_id: "message-raw", chat_id: "recipient-raw" },
+  }), { duplicate: false });
+  assert.ok(claudeCalls[0].join(" ").includes("claude-run-"));
+  assert.ok(claudeCalls[0].join(" ").includes("claude-reply-"));
+  assert.equal(await claudeHook.recordOutboundCompletion({
+    inboundMessageId: "message-raw",
+    providerReceipt: "provider-raw",
+  }), true);
+  assert.ok(claudeCalls[1].join(" ").includes("claude-run-"));
   assert.deepStrictEqual(mapCodexMessageToImEvent({
     method: "turn/cancelled",
     params: { threadId: "thread-cancel", turnId: "turn-cancel" },

@@ -4,12 +4,18 @@ const { promisify } = require("util");
 
 const execFileAsync = promisify(execFile);
 
+const DEFAULT_NAMESPACE = "codex";
+const NAMESPACE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const MAX_STARTED_RUN_IDS = 2048;
+
 class DeliveryReceiptHook {
-  constructor({ cliPath = "", ledgerPath = "", exec = execFileAsync } = {}) {
+  constructor({ cliPath = "", ledgerPath = "", namespace = "", exec = execFileAsync } = {}) {
     this.cliPath = String(cliPath || "").trim();
     this.ledgerPath = String(ledgerPath || "").trim();
+    this.namespace = normalizeNamespace(namespace);
     this.exec = exec;
     this.completedRunIds = new Set();
+    this.startedRunIds = new Set();
   }
 
   get enabled() {
@@ -25,7 +31,7 @@ class DeliveryReceiptHook {
       return { duplicate: false };
     }
 
-    const ids = buildReceiptIds(rawMessageId);
+    const ids = buildReceiptIds(rawMessageId, this.namespace);
     const rawEventId = String(data?.header?.event_id || data?.event_id || "").trim();
     const chatId = String(data?.message?.chat_id || "").trim();
     const args = [
@@ -34,7 +40,7 @@ class DeliveryReceiptHook {
       "--message-id", ids.messageId,
       "--run-id", ids.runId,
       "--delivery-id", ids.deliveryId,
-      "--fingerprint", sha256(`codex-feishu-private-reply:${chatId}:${rawMessageId}`),
+      "--fingerprint", sha256(`${this.namespace}-feishu-private-reply:${chatId}:${rawMessageId}`),
     ];
     if (rawEventId) {
       args.push("--event-id", `evt-${sha256(rawEventId).slice(0, 48)}`);
@@ -53,11 +59,34 @@ class DeliveryReceiptHook {
     }
   }
 
+  markTurnStarted(inboundMessageId = "") {
+    if (!this.enabled || !inboundMessageId) {
+      return false;
+    }
+    const runId = buildReceiptIds(inboundMessageId, this.namespace).runId;
+    this.startedRunIds.add(runId);
+    while (this.startedRunIds.size > MAX_STARTED_RUN_IDS) {
+      const oldest = this.startedRunIds.values().next().value;
+      if (!oldest) {
+        break;
+      }
+      this.startedRunIds.delete(oldest);
+    }
+    return true;
+  }
+
+  hasTurnStarted(inboundMessageId = "") {
+    if (!this.enabled || !inboundMessageId) {
+      return false;
+    }
+    return this.startedRunIds.has(buildReceiptIds(inboundMessageId, this.namespace).runId);
+  }
+
   async recordOutboundCompletion({ inboundMessageId = "", providerReceipt = "" } = {}) {
     if (!this.enabled || !inboundMessageId || !providerReceipt) {
       return false;
     }
-    const ids = buildReceiptIds(inboundMessageId);
+    const ids = buildReceiptIds(inboundMessageId, this.namespace);
     if (this.completedRunIds.has(ids.runId)) {
       return true;
     }
@@ -109,6 +138,16 @@ class DeliveryReceiptHook {
     });
   }
 
+  async recordSuppressed({ inboundMessageId = "", reason = "no-turn" } = {}) {
+    return this.recordTerminal({
+      inboundMessageId,
+      generationStatus: "skipped",
+      deliveryStatus: "suppressed",
+      receiptPrefix: "suppressed",
+      detail: reason,
+    });
+  }
+
   async recordTerminal({
     inboundMessageId,
     generationStatus,
@@ -119,7 +158,7 @@ class DeliveryReceiptHook {
     if (!this.enabled || !inboundMessageId) {
       return false;
     }
-    const ids = buildReceiptIds(inboundMessageId);
+    const ids = buildReceiptIds(inboundMessageId, this.namespace);
     try {
       await this.exec(this.cliPath, [
         "--path", this.ledgerPath,
@@ -137,12 +176,18 @@ class DeliveryReceiptHook {
   }
 }
 
-function buildReceiptIds(rawMessageId) {
+function normalizeNamespace(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  return NAMESPACE_PATTERN.test(normalized) ? normalized : DEFAULT_NAMESPACE;
+}
+
+function buildReceiptIds(rawMessageId, namespace = DEFAULT_NAMESPACE) {
   const digest = sha256(rawMessageId);
+  const prefix = normalizeNamespace(namespace);
   return {
     messageId: `msg-${digest.slice(0, 48)}`,
-    runId: `codex-run-${digest.slice(0, 48)}`,
-    deliveryId: `codex-reply-${digest.slice(0, 48)}`,
+    runId: `${prefix}-run-${digest.slice(0, 48)}`,
+    deliveryId: `${prefix}-reply-${digest.slice(0, 48)}`,
   };
 }
 
@@ -165,4 +210,4 @@ function sanitizeReceiptPart(value) {
     .slice(0, 48) || "unknown";
 }
 
-module.exports = { DeliveryReceiptHook, buildReceiptIds };
+module.exports = { DeliveryReceiptHook, buildReceiptIds, normalizeNamespace };
