@@ -87,7 +87,129 @@ function optimizeCardKitMarkdown(text) {
     normalized = normalized.replace(`${marker}${index}___`, `\n\n${block}\n\n`);
   });
 
+  normalized = enforceCardKitSpacing(normalized);
   return normalized.replace(/\n{4,}/g, "\n\n\n").trim();
+}
+
+function enforceCardKitSpacing(text) {
+  const lines = String(text || "").split("\n");
+  const output = [];
+  let inFence = false;
+  let fenceMarker = "";
+  let inTable = false;
+  let previousType = "blank";
+  let previousListIndent = -1;
+
+  const blank = () => {
+    if (output.length && output[output.length - 1] !== "") {
+      output.push("");
+    }
+  };
+  const resetList = () => {
+    previousListIndent = -1;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inFence) {
+      output.push(line);
+      if (trimmed.startsWith(fenceMarker)) {
+        inFence = false;
+        previousType = "code";
+      }
+      continue;
+    }
+
+    const fence = line.match(/^\s*(```|~~~)/);
+    if (fence) {
+      blank();
+      output.push(line);
+      inFence = true;
+      fenceMarker = fence[1];
+      previousType = "code";
+      continue;
+    }
+
+    if (!trimmed) {
+      output.push("");
+      previousType = "blank";
+      inTable = false;
+      resetList();
+      continue;
+    }
+
+    if (/^\s*\|/.test(line)) {
+      if (!inTable) {
+        blank();
+      }
+      output.push(line);
+      inTable = true;
+      previousType = "table";
+      resetList();
+      continue;
+    }
+    if (inTable) {
+      blank();
+      inTable = false;
+    }
+
+    const heading = /^\s{0,3}#{1,6}\s+/.test(line);
+    const boldSection = /^\s*\*\*[^*]+\*\*:?\s*$/.test(line);
+    if (heading || boldSection) {
+      if (previousType !== "blank" && previousType !== "heading") {
+        blank();
+      }
+      output.push(line);
+      previousType = "heading";
+      resetList();
+      continue;
+    }
+
+    const list = line.match(/^(\s*)(?:[-+*]|\d+[.)])\s+/);
+    if (list) {
+      const indent = list[1].length;
+      if (previousType === "list") {
+        if (indent <= previousListIndent) {
+          blank();
+        }
+      } else if (previousType !== "blank") {
+        blank();
+      }
+      output.push(line);
+      previousType = "list";
+      previousListIndent = indent;
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      if (previousType !== "quote" && previousType !== "blank") {
+        blank();
+      }
+      output.push(line);
+      previousType = "quote";
+      resetList();
+      continue;
+    }
+
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blank();
+      output.push(line);
+      previousType = "rule";
+      resetList();
+      continue;
+    }
+
+    if (previousType === "heading" || previousType === "list" || previousType === "table" || previousType === "quote" || previousType === "code") {
+      blank();
+    } else if (previousType === "paragraph" && /[：:]\s*$/.test(output[output.length - 1] || "")) {
+      blank();
+    }
+    output.push(line);
+    previousType = "paragraph";
+    resetList();
+  }
+
+  return output.join("\n");
 }
 
 function downgradeHeadingsForCardKit(text) {

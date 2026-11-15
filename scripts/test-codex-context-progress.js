@@ -102,16 +102,19 @@ async function main() {
   await refreshStreamingStatus(runtime, Date.now());
   assert.equal(updatedCards.length, 2, "quiet but active turns must refresh the existing card");
   const heartbeatCard = JSON.stringify(updatedCards.at(-1));
-  assert.match(heartbeatCard, /尚未结束/);
+  assert.match(heartbeatCard, /模型仍在执行/);
+  assert.match(heartbeatCard, /已用时/);
   assert.doesNotMatch(heartbeatCard, /正在拆解任务/);
   assert.match(heartbeatCard, /停止/);
   await refreshStreamingStatus(runtime, Date.now() + 1000);
   assert.equal(updatedCards.length, 2, "heartbeat refresh must be throttled");
+  await refreshStreamingStatus(runtime, Date.now() + 16000);
+  assert.equal(updatedCards.length, 3, "heartbeat should refresh again after 15 seconds");
   assert.equal(runtime.activeTurnLastActivityAtByThreadId.get(threadId), activityBefore,
     "UI heartbeat must never keep a dead backend alive in the watchdog");
   runtime.activeTurnIdByThreadId.delete(threadId);
   await refreshStreamingStatus(runtime, Date.now() + 40000);
-  assert.equal(updatedCards.length, 2, "heartbeat must not resurrect a finished task");
+  assert.equal(updatedCards.length, 3, "heartbeat must not resurrect a finished task");
   const entry = runtime.replyCardByRunKey.get(runKey);
   const failedCard = buildCardKitFinalCard(runtime, { ...entry, state: "failed" });
   assert.match(JSON.stringify(failedCard), /140\.0k\/200\.0k/);

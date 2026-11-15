@@ -1,5 +1,5 @@
 ﻿
-const { sanitizeAssistantMarkdown } = require("../../shared/assistant-markdown");
+const { formatCardKitAssistantMarkdown, sanitizeAssistantMarkdown } = require("../../shared/assistant-markdown");
 const { splitOutputForCollapsedDisplay } = require("../../shared/output-collapse");
 const { normalizeText, resolveEffectiveModelForEffort } = require("../../shared/model-catalog");
 
@@ -267,7 +267,7 @@ function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "",
 }
 
 function buildLegacyOutputElements(content, state, outputVisibleTailPercent) {
-  const text = sanitizeAssistantMarkdown(content);
+  const text = formatCardKitAssistantMarkdown(content);
   if (state !== "completed" || Array.from(text).length < 500) {
     return [{ tag: "div", text: { tag: "lark_md", content: text } }];
   }

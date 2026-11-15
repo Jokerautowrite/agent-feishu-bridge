@@ -28,6 +28,49 @@ function testFinalAnswerCanBeSeparatedWithGenericMarker() {
   assert.match(output.preAnswerText, /collecting public-safe context/);
 }
 
+function testCardKitSpacingForListsAndHeadings() {
+  const input = [
+    "## 处理结果",
+    "1. one",
+    "2. two",
+    "   - child a",
+    "   - child b",
+    "3. three",
+    "",
+    "**注意：**",
+    "next paragraph",
+  ].join("\n");
+
+  const output = formatCardKitAssistantMarkdown(input);
+  assert.match(output, /##### 处理结果\n\n1\. one/);
+  assert.match(output, /1\. one\n\n2\. two/);
+  assert.match(output, /2\. two\n   - child a/);
+  assert.match(output, /   - child a\n\n   - child b/);
+  assert.match(output, /   - child b\n\n3\. three/);
+  assert.match(output, /\*\*注意：\*\*\n\nnext paragraph/);
+}
+
+function testCardKitSpacingKeepsCodeAndTablesIntact() {
+  const input = [
+    "## 配置",
+    "```bash",
+    "echo one",
+    "echo two",
+    "```",
+    "| key | value |",
+    "| --- | --- |",
+    "| a | 1 |",
+    "after table",
+  ].join("\n");
+
+  const output = formatCardKitAssistantMarkdown(input);
+  assert.match(output, /```bash\necho one\necho two\n```/);
+  assert.match(output, /\| key \| value \|/);
+  assert.match(output, /\| a \| 1 \|\n\nafter table/);
+}
+
 testThinkTagsAreRemoved();
 testFinalAnswerCanBeSeparatedWithGenericMarker();
+testCardKitSpacingForListsAndHeadings();
+testCardKitSpacingKeepsCodeAndTablesIntact();
 console.log("assistant markdown fixtures ok");

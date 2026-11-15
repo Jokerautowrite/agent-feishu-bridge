@@ -1483,7 +1483,7 @@ async function refreshStreamingStatus(runtime, now = Date.now()) {
     if (entry.state !== "streaming" || !entry.messageId
       || runtime.activeTurnIdByThreadId.get(entry.threadId) !== entry.turnId
       || runtime.replyFlushInFlightByRunKey.has(runKey)
-      || now - (entry.progressHeartbeatAt || 0) < 30000) continue;
+      || now - (entry.progressHeartbeatAt || 0) < 15000) continue;
     entry.progressHeartbeatAt = now;
     updates.push(scheduleReplyCardFlush(runtime, runKey, { immediate: true }));
   }
@@ -1590,7 +1590,17 @@ function formatReplyElapsed(startedAt) {
   if (elapsedSeconds < 10) {
     return `${elapsedSeconds.toFixed(1)}s`;
   }
-  return `${Math.round(elapsedSeconds)}s`;
+  const total = Math.round(elapsedSeconds);
+  if (total < 60) {
+    return `${total}s`;
+  }
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes < 60) {
+    return `${minutes}分${String(seconds).padStart(2, "0")}秒`;
+  }
+  const hours = Math.floor(minutes / 60);
+  return `${hours}小时${String(minutes % 60).padStart(2, "0")}分`;
 }
 
 function formatUsageText(tokenUsage) {
@@ -1664,7 +1674,9 @@ function formatThinkingText({
   }
 
   if (state === "streaming") {
-    sections.push("**当前状态**\n- 本轮尚未结束；最新工具状态见执行面板。");
+    sections.push(elapsed
+      ? `**当前状态**\n- 模型仍在执行，已用时 ${elapsed}；最新工具状态见执行面板。`
+      : "**当前状态**\n- 模型仍在执行；最新工具状态见执行面板。");
   }
 
   if (state === "failed") {
