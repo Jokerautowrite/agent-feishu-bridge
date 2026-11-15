@@ -14,85 +14,143 @@
  *
  * Claude 侧用 `claude -p --output-format stream-json`，把流式事件翻成上面那套。
  */
-const { spawn, execFile } = require("child_process");
+const { spawn } = require("child_process");
 const { randomUUID } = require("crypto");
 const path = require("path");
 const os = require("os");
+const fs = require("fs");
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const DEFAULT_CWD = process.env.CLAUDE_BRIDGE_CWD || os.homedir();
 const SUPPORTED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-// 模型目录的真源是「cc-switch 当前 Claude provider 的上游 /v1/models」。
-// 2026-09-27 之前这里硬编码了 opencodex 的 sub2/* 路由名，但桥早已改走
-// cc-switch(15721) 不再经过 opencodex，那些名字在飞书选择器里就是死条目。
-const CC_SWITCH_DB = process.env.CC_SWITCH_DB
-  || path.join(os.homedir(), ".cc-switch", "cc-switch.db");
-const CC_SWITCH_PYTHON = process.env.CLAUDE_BRIDGE_PYTHON || "python3";
+// 模型目录的真源是「cc-switch 本地路由服务的 /v1/models」。
+// cc-switch 是渠道的唯一管理者：聚合模式（Stack）下它把每家渠道的模型以
+// `ccs-claude-<渠道key>--<模型>` 发布出来，请求带这个 id 回来时由它自己解码并转发。
+// 桥只做两件事：读这个列表、把选中的 id 原样交给 `claude --model`。不解释前缀、
+// 不读它的数据库、不自己拼渠道名、不碰任何上游 key。
+const CC_SWITCH_PROXY_BASE_URL = String(
+  process.env.CLAUDE_BRIDGE_CC_SWITCH_URL || "http://127.0.0.1:15721"
+).replace(/\/+$/, "");
 const MODEL_CATALOG_TTL_MS = Number(process.env.CLAUDE_BRIDGE_MODEL_CATALOG_TTL_MS || 300000);
 // 启动时会走一次模型目录刷新，超时要留足余量（外层 15s 就判失败）
 const UPSTREAM_MODELS_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_MODELS_TIMEOUT_MS || 6000);
-// 拉上游失败时的兜底：Claude Code 的档位名，桥默认模型就靠这些档位映射到上游模型
+// 拉 cc-switch 失败时的兜底：Claude Code 的档位名。它们不带渠道前缀，会走
+// cc-switch 的默认路由（默认渠道），所以永远是可用的，只是选择不到其他渠道。
 const STATIC_MODEL_CATALOG = [
   { id: "claude-fable-5", displayName: "DeepSeek Flash (Fable档)" },
   { id: "claude-opus-4-8", displayName: "Opus 4.8" },
   { id: "claude-sonnet-5", displayName: "Sonnet 5" },
   { id: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5" },
 ];
-const CC_SWITCH_PROVIDER_QUERY = [
-  "import sqlite3, json, sys",
-  "try:",
-  "    conn = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True, timeout=2)",
-  "    row = conn.execute(\"SELECT settings_config FROM providers WHERE app_type='claude' AND is_current=1 LIMIT 1\").fetchone()",
-  "    env = (json.loads(row[0]).get('env') or {}) if row else {}",
-  "    print(json.dumps({'baseUrl': env.get('ANTHROPIC_BASE_URL', ''), 'apiKey': env.get('ANTHROPIC_AUTH_TOKEN', '')}))",
-  "except Exception:",
-  "    print('{}')",
-].join("\n");
 
 /**
- * 读 cc-switch 里当前 Claude provider 的上游地址与 key。
- * 桥自身只拿到 15721 这个本地代理地址，上游凭据只有 cc-switch 的库里才有。
+ * 拉 cc-switch 本地路由服务的模型目录（Anthropic 形状）。
+ * 这是 cc-switch 在「路由 / 聚合」模式下发布给客户端的模型列表：默认渠道的模型是
+ * 不带前缀的别名，其余渠道的是 `ccs-claude-<key>--<model>`。id 一律原样保留。
  */
-function readCcSwitchClaudeProvider() {
-  return new Promise((resolve) => {
-    execFile(
-      CC_SWITCH_PYTHON,
-      ["-c", CC_SWITCH_PROVIDER_QUERY, CC_SWITCH_DB],
-      { timeout: 3000, maxBuffer: 1 << 20 },
-      (error, stdout) => {
-        if (error) return resolve(null);
-        try {
-          const parsed = JSON.parse(String(stdout || "").trim() || "{}");
-          resolve(parsed && parsed.baseUrl && parsed.apiKey ? parsed : null);
-        } catch {
-          resolve(null);
-        }
-      }
-    );
-  });
-}
-
-/** 拉上游 /v1/models，返回模型 id 列表。 */
-async function fetchUpstreamModelIds({ baseUrl, apiKey }) {
-  const url = String(baseUrl).replace(/\/+$/, "") + "/models";
+async function fetchCcSwitchModels(baseUrl = CC_SWITCH_PROXY_BASE_URL) {
+  const url = `${String(baseUrl).replace(/\/+$/, "")}/v1/models?limit=1000`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), UPSTREAM_MODELS_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${apiKey}`, "x-api-key": apiKey },
+      // cc-switch 只按 anthropic-version / x-api-key 认出「这是模型发现请求」，
+      // 不校验 key（代理凭据由它自己管理）。
+      headers: { "anthropic-version": "2023-06-01", "x-api-key": "PROXY_MANAGED" },
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     const raw = Array.isArray(body?.data) ? body.data
       : Array.isArray(body?.models) ? body.models : [];
-    return raw
-      .map((item) => (typeof item === "string" ? item : item?.id))
-      .map((id) => String(id || "").trim())
-      .filter(Boolean);
+    return raw.map((item) => {
+      const id = String((typeof item === "string" ? item : item?.id) || "").trim();
+      if (!id) return null;
+      return {
+        id,
+        displayName: String(
+          (typeof item === "string" ? "" : (item?.display_name || item?.displayName || "")) || ""
+        ).trim(),
+        description: String(
+          (typeof item === "string" ? "" : (item?.description || "")) || ""
+        ).trim(),
+        contextWindow: windowFromDescription(
+          String((typeof item === "string" ? "" : (item?.description || "")) || "").trim()
+        ),
+      };
+    }).filter(Boolean);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 拆 CC Switch 聚合 id：`ccs-claude-<渠道key>--<模型>[1M]`。
+ * key 里不会出现 `--`（CC Switch 生成 key 时会把连续连字符压掉），所以第一个 `--` 就是分隔。
+ * `[1M]` 只去展示层，原始 id 保留给 CLI。
+ */
+function parseCcSwitchModelId(id) {
+  const raw = String(id || "").trim();
+  if (!/^ccs-claude-/i.test(raw)) return { channel: "", upstream: raw };
+  const rest = raw.slice("ccs-claude-".length);
+  const sep = rest.indexOf("--");
+  if (sep <= 0) return { channel: "", upstream: raw };
+  return {
+    channel: rest.slice(0, sep),
+    upstream: rest.slice(sep + 2).replace(/\[[^\]]*\]\s*$/, "").trim(),
+  };
+}
+
+/**
+ * 渠道展示别名的配置格式：`5yuantoken=5yuan,foo=bar`。
+ * CC Switch 的 key 是它的内部渠道标识（例如 5yuantoken），飞书沿用 Chuang 的短
+ * 渠道名（5yuan）。别名只影响展示；用户选完仍按原始 key 映射回 CC Switch id。
+ */
+function parseChannelAliases(value) {
+  const aliases = {};
+  for (const part of String(value || "").split(",")) {
+    const [from, to] = part.split("=").map((item) => item.trim());
+    if (from && to) aliases[from.toLowerCase()] = to;
+  }
+  return aliases;
+}
+
+/**
+ * 给模型条目录入展示字段。fetch 回来的和测试注入的都走这一条：
+ *   channel   = cc-switch 内部渠道 key
+ *   upstream  = 上游模型名（不带 [1M]）
+ *   displayId = `<渠道展示名>/<上游模型名>`，就是飞书里看到的格式
+ */
+function enrichCcSwitchModels(items, aliases = {}) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => {
+      const id = String(item?.id || (typeof item === "string" ? item : "") || "").trim();
+      if (!id) return null;
+      const parsed = parseCcSwitchModelId(id);
+      const alias = aliases[String(parsed.channel || "").toLowerCase()];
+      return {
+        id,
+        channel: parsed.channel,
+        upstream: parsed.upstream,
+        displayId: parsed.channel ? `${alias || parsed.channel}/${parsed.upstream}` : id,
+        displayName: String(item?.displayName || item?.display_name || "").trim() || id,
+        contextWindow: Number(item?.contextWindow || 0),
+      };
+    })
+    .filter(Boolean);
+}
+
+/**
+ * cc-switch 在模型说明末尾写了窗口：「5yuantoken · deepseek-v4.1-flash · 265K」/「· 1M」。
+ * 这是它自己发布的权威值，比 Claude CLI 对未知模型名的猜测准。
+ */
+function windowFromDescription(description) {
+  const text = String(description || "");
+  const million = text.match(/(\d+(?:\.\d+)?)\s*M\b/i);
+  if (million) return Math.round(Number(million[1]) * 1_000_000);
+  const thousand = text.match(/(\d+)\s*K\b/i);
+  if (thousand) return Number(thousand[1]) * 1000;
+  return 0;
 }
 // 首个事件的等待上限：超过就认定后端没起来，主动失败而不是让人干等
 const FIRST_EVENT_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_FIRST_EVENT_MS || 45000);
@@ -112,6 +170,158 @@ function normalizeModel(m) {
 }
 
 /**
+ * 传给 `claude --model` 的 id。
+ *
+ * cc-switch 聚合（Stack）的 id 形如 `ccs-claude-<渠道>--<模型>[1M]`：**末尾的 [1M] 是
+ * cc-switch 自己写的**，Claude Code 靠它按 1M 算窗口，cc-switch 转发上游前会剥掉。
+ * 所以这种 id 一律原样传，不能碰。
+ *
+ * 其它模型名保留上面的兜底：带方括号后缀会让 `-p` 静默卡死，剥掉更安全。
+ */
+function cliModelId(m) {
+  const raw = String(m || "").trim();
+  if (!raw) return "";
+  if (/^ccs-/i.test(raw)) return raw;
+  return normalizeModel(raw);
+}
+
+/**
+ * 飞书里展示的模型名 → cc-switch 的完整 id。
+ *
+ * 飞书要和 Chuang 一致，用 `<渠道>/<模型>`（5yuan/deepseek-v4.1-flash、
+ * deepseek/deepseek-flash），而不是把 cc-switch 内部 id
+ * `ccs-claude-<key>--<模型>` 直接甩给用户看。两者一一对应：
+ *   ccs-claude-5yuantoken--deepseek-v4.1-flash → 5yuan/deepseek-v4.1-flash
+ *   ccs-claude-deepseek--deepseek-flash[1M]     → deepseek/deepseek-flash
+ * 1M 标记不放进展示名，转发时仍由原始 id 带上。
+ *
+ * 反过来，用户在飞书里选/发过来的 `5yuan/xxx`、`deepseek/xxx`，或者历史会话里
+ * 的 cc-switch 原始 id，都必须无损映射回 cc-switch 的真实 id 再交给 CLI。
+ */
+function toDisplayModelId(id, catalog = []) {
+  const raw = String(id || "").trim();
+  if (!raw) return "";
+  const hit = catalog.find((item) => String(item.id || "").toLowerCase() === raw.toLowerCase());
+  if (hit && hit.displayId) {
+    return hit.displayId;
+  }
+  if (hit && hit.channel && hit.upstream) {
+    return hit.displayId;
+  }
+  if (!/^ccs-claude-/i.test(raw)) return raw;
+  const body = raw.slice("ccs-claude-".length);
+  const stripped = body.replace(/\[[^\]]*\]\s*$/, "");
+  const sep = stripped.indexOf("--");
+  if (sep <= 0) return raw;
+  return `${body.slice(0, sep)}/${body.slice(sep + 2)}`;
+}
+
+/**
+ * 展示名 → CC Switch 原始 id。catalog 是 CC Switch /v1/models 返回的条目。
+ * 匹配顺序：原始 id 精确命中 → 展示名精确命中 → 裸模型名唯一命中。
+ * 裸名同时对应多个渠道时不做猜测，抛错让用户明确选。
+ */
+function toCcSwitchModelId(id, catalog = []) {
+  const raw = String(id || "").trim();
+  if (!raw) return "";
+  const items = Array.isArray(catalog) ? catalog : [];
+  if (/^ccs-claude-/i.test(raw)) {
+    const exact = items.find((item) => String(item.id || "").toLowerCase() === raw.toLowerCase());
+    return exact ? exact.id : raw;
+  }
+  const lower = raw.toLowerCase();
+  const exact = items.find((item) => String(item.displayId || "").toLowerCase() === lower
+    || String(item.id || "").toLowerCase() === lower);
+  if (exact) return exact.id;
+  const bare = bareModelName(raw).toLowerCase();
+  const matches = items.filter((item) => {
+    const upstream = String(item.upstream || bareModelName(item.id) || "").toLowerCase();
+    return upstream === bare || bareModelName(item.id).toLowerCase() === bare;
+  });
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    const names = matches.map((item) => String(item.displayId || item.id || "")).join("、");
+    throw new Error(`模型 "${raw}" 对应多个渠道（${names}），请带渠道前缀选择，例如 ${matches[0].displayId || matches[0].id}`);
+  }
+  throw new Error(`模型 "${raw}" 不在 CC Switch 的模型目录里，请重新选择`);
+}
+
+/**
+ * 模型 id 的「裸模型名」：去掉 cc-switch 的渠道前缀和 1M 标记后的部分。
+ * 只用来在列表里把用户配置的默认模型对上号，不参与路由——路由全在 cc-switch 那边。
+ *   ccs-claude-deepseek--deepseek-flash[1M] → deepseek-flash
+ */
+function bareModelName(id) {
+  const raw = normalizeModel(id);
+  const sep = raw.lastIndexOf("--");
+  return (sep >= 0 ? raw.slice(sep + 2) : raw).trim();
+}
+
+/**
+ * Claude Code 的 session transcript 路径。
+ * 目录名是 cwd 里每个非字母数字字符换成 `-`：
+ *   /home/ubuntu        → -home-ubuntu
+ *   /home/ubuntu/.claude → -home-ubuntu--claude
+ */
+function transcriptPathFor(sessionId, cwd) {
+  const sid = String(sessionId || "").trim();
+  const dir = String(cwd || "").trim();
+  if (!sid || !dir) return "";
+  return path.join(os.homedir(), ".claude", "projects", dir.replace(/[^a-zA-Z0-9]/g, "-"), `${sid}.jsonl`);
+}
+
+/**
+ * 真实「当前上下文占用」。
+ *
+ * 为什么不能直接用 result 里的用量：
+ *   - `usage.input_tokens` / `modelUsage[m].inputTokens` 是**整轮累计**——每次工具调用
+ *     都要把完整上下文再发一遍，一轮 8 次工具调用就约等于 8 倍上下文。
+ *     2026-10-09 实测：一个 3 次 echo 的小任务累计 132k，而真实占用只有 ~45k。
+ *     拿累计值当占用 → 飞书卡片「2 句话就 284k/265k (100%)」。
+ *   - stream-json 的 assistant 事件 usage 经 cc-switch 代理后恒为 0，也拿不到单次值。
+ *
+ * transcript 里每行一条 API 调用记录，带该次真实 usage。取最后一条非 sidechain 的
+ * assistant 记录的输入侧 token（含 cache 读写）＝ 最近一次请求实际发出去的量，
+ * 也就是真正的上下文占用。sidechain 是子 agent 自己的上下文，必须排除。
+ */
+function readLiveContextTokens(sessionId, cwd) {
+  const file = transcriptPathFor(sessionId, cwd);
+  if (!file) return 0;
+  let text;
+  try {
+    const stat = fs.statSync(file);
+    // 只读尾部：transcript 会长到几十 MB，全文读会拖慢每轮收尾。
+    const start = Math.max(0, stat.size - 1024 * 1024);
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(stat.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      text = buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 0;
+  }
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    // 尾部窗口可能从一行中间切进来，parse 失败直接跳过。
+    if (!line || line.charCodeAt(0) !== 123 /* { */) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (rec.type !== "assistant" || rec.isSidechain) continue;
+    const u = rec.message?.usage;
+    if (!u) continue;
+    const n = Number(u.input_tokens || 0)
+      + Number(u.cache_read_input_tokens || 0)
+      + Number(u.cache_creation_input_tokens || 0);
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
+/**
  * 把平铺用量包成卡片端期望的 { last:{...}, modelContextWindow } 结构。
  * 卡片 formatContextText 只认 tokenUsage.last.totalTokens + modelContextWindow，
  * 平铺结构会让「📝 上下文 xx/xx (x%)」进度条整行缺失。
@@ -120,10 +330,13 @@ function normalizeModel(m) {
 function buildCardUsage(usage, modelContextWindow) {
   const inputTokens = Number(usage?.inputTokens || 0);
   const outputTokens = Number(usage?.outputTokens || 0);
+  // totalTokens 是卡片进度条的分子：必须是「当前上下文占用」，不是累计用量。
+  // 调用方拿到真实值就显式传进来；拿不到才退回 input+output（会虚高，见 readLiveContextTokens）。
+  const explicitTotal = Number(usage?.totalTokens || 0);
   const last = {
     inputTokens,
     outputTokens,
-    totalTokens: Number(usage?.totalTokens || (inputTokens + outputTokens)),
+    totalTokens: explicitTotal > 0 ? explicitTotal : (inputTokens + outputTokens),
   };
   const out = { last };
   if (modelContextWindow > 0) out.modelContextWindow = modelContextWindow;
@@ -135,6 +348,16 @@ class ClaudeRpcClient {
     this.env = opts.env || process.env;
     this.logLevel = opts.logLevel || "info";
     this.model = opts.model || process.env.CLAUDE_BRIDGE_MODEL || "";
+    this.ccSwitchBaseUrl = String(
+      opts.ccSwitchBaseUrl || this.env.CLAUDE_BRIDGE_CC_SWITCH_URL || CC_SWITCH_PROXY_BASE_URL
+    ).replace(/\/+$/, "");
+    // 渠道展示别名：CC Switch 内部 key → 飞书里显示的渠道名（Chuang 同款短名）
+    this.channelAliases = {
+      ...parseChannelAliases(this.env.CLAUDE_BRIDGE_CHANNEL_ALIASES || "5yuantoken=5yuan"),
+      ...(opts.channelAliases && typeof opts.channelAliases === "object" ? opts.channelAliases : {}),
+    };
+    this.ccSwitchModels = Array.isArray(opts.ccSwitchModels) ? opts.ccSwitchModels : null;
+    this.upstreamCache = null;
     this.cwd = opts.workspaceRoot || DEFAULT_CWD;
     this.command = opts.command || CLAUDE_BIN;
     this.commandArgs = Array.isArray(opts.commandArgs) ? opts.commandArgs : [];
@@ -197,32 +420,45 @@ class ClaudeRpcClient {
    * 返回值形状对不上会在启动时抛 "model/list returned no models"。
    */
   async listModels() {
-    const configuredModel = normalizeModel(this.model);
-    const upstreamIds = await this.loadUpstreamModelIds();
-    const staticNames = new Map(STATIC_MODEL_CATALOG.map((item) => [item.id, item.displayName]));
-    const entries = [];
+    const catalog = await this.loadCcSwitchModels();
+    const configuredModel = toDisplayModelId(cliModelId(this.model), catalog);
+    const catalogWindows = new Map(
+      catalog.map((item) => [item.id.toLowerCase(), Number(item.contextWindow || 0)])
+    );
     const seen = new Set();
-    const push = (id) => {
-      const key = String(id || "").trim();
-      if (!key) return;
-      const lower = key.toLowerCase();
+    const entries = [];
+    const push = (rawId, displayName) => {
+      const id = toDisplayModelId(rawId, catalog);
+      if (!id) return;
+      const lower = id.toLowerCase();
       // sub2/* 是 opencodex 的路由名，桥不再经过 opencodex，列出来也选不动
       if (seen.has(lower) || lower.startsWith("sub2/")) return;
       seen.add(lower);
+      const source = catalog.find((item) => item.displayId.toLowerCase() === lower);
       entries.push({
-        id: key,
-        model: key,
-        displayName: staticNames.get(key) || key,
-        isDefault: key === configuredModel,
+        id,
+        model: id,
+        displayName: String(displayName || "").trim() || id,
+        // cc-switch 发布的窗口（没发布就是 0，卡片会退回 CLI 报的值）
+        contextWindow: catalogWindows.get(String(source?.id || rawId).toLowerCase()) || 0,
+        isDefault: configuredModel ? id === configuredModel : false,
         supportedReasoningEfforts: [...SUPPORTED_EFFORTS],
       });
     };
-    // 桥当前配置的模型必须进列表且排第一：飞书卡片的当前选中项靠它定位
-    push(configuredModel);
-    if (upstreamIds.length) {
-      for (const id of upstreamIds) push(id);
+    // 桥当前配置的模型必须进列表且排第一：飞书卡片的当前选中项靠它定位。
+    // 配置里可能是完整渠道 id，也可能只是裸模型名，两种都保证能选中。
+    const configuredHit = configuredModel
+      ? catalog.find((item) => item.displayId.toLowerCase() === configuredModel.toLowerCase())
+      : null;
+    push(configuredHit ? configuredHit.displayId : configuredModel,
+      configuredHit ? configuredHit.displayName : "");
+    if (configuredModel && !configuredHit) {
+      this.log(`配置的模型 "${configuredModel}" 不在 cc-switch 目录里，仍作为条目保留`);
+    }
+    if (catalog.length) {
+      for (const item of catalog) push(item.displayId, item.displayName);
     } else {
-      for (const item of STATIC_MODEL_CATALOG) push(item.id);
+      for (const item of STATIC_MODEL_CATALOG) push(item.id, item.displayName);
     }
     if (entries.length && !entries.some((item) => item.isDefault)) {
       entries[0].isDefault = true;
@@ -231,30 +467,62 @@ class ClaudeRpcClient {
   }
 
   /**
-   * 当前 provider 的上游模型 id，带 TTL 缓存。
+   * cc-switch 发布的模型目录，带 TTL 缓存。
    * 拉取失败时退回上一次成功的结果，避免在网络抖动时把选择器清空。
+   * 每条都同时保留：
+   *   id        cc-switch 原始 id（给 claude --model 用）
+   *   displayId 飞书展示 id（`<渠道>/<模型>`，与 Chuang 同格式）
    */
-  async loadUpstreamModelIds() {
+  async loadCcSwitchModels() {
+    if (this.ccSwitchModels) {
+      return enrichCcSwitchModels(this.ccSwitchModels, this.channelAliases);
+    }
     const now = Date.now();
     if (this.upstreamCache && now - this.upstreamCache.at < MODEL_CATALOG_TTL_MS) {
-      return this.upstreamCache.ids;
+      return this.upstreamCache.models;
     }
-    let ids = [];
+    let models = [];
     try {
-      const provider = await readCcSwitchClaudeProvider();
-      if (provider) {
-        ids = await fetchUpstreamModelIds(provider);
-      } else {
-        this.log("未读到 cc-switch 当前 Claude provider，模型列表回退静态目录");
-      }
+      models = await fetchCcSwitchModels(this.ccSwitchBaseUrl);
     } catch (error) {
-      this.log(`拉取上游模型列表失败：${error.message}`);
+      this.log(`拉取 cc-switch 模型目录失败：${error.message}`);
     }
-    if (!ids.length && this.upstreamCache?.ids?.length) {
-      return this.upstreamCache.ids;
+    // 注入的测试数据也走同一套补全，渠道别名在这里统一应用
+    models = enrichCcSwitchModels(models, this.channelAliases);
+    if (!models.length && this.upstreamCache?.models?.length) {
+      return this.upstreamCache.models;
     }
-    this.upstreamCache = { at: now, ids };
-    return ids;
+    this.upstreamCache = { at: now, models };
+    return models;
+  }
+
+  /**
+   * 卡片分母用的上下文窗口，按优先级：
+   *   1. cc-switch 发布的窗口（模型说明里的 265K / 1M）——它最清楚这家渠道的真实上限；
+   *   2. id 带 [1M] 标记 → 1M；
+   *   3. 客户端配置里的 CLAUDE_CODE_MAX_CONTEXT_TOKENS；
+   *   4. Claude CLI 报的 modelUsage.contextWindow（不认识的模型名时它会瞎猜，只能垫底）。
+   */
+  async contextWindowForModel(modelId, cliReported = 0) {
+    const id = String(modelId || "").trim();
+    const key = id.toLowerCase();
+    try {
+      const models = await this.loadCcSwitchModels();
+      const hit = models.find((item) => item.id.toLowerCase() === key
+        || item.displayId.toLowerCase() === key);
+      if (hit && Number(hit.contextWindow) > 0) return Number(hit.contextWindow);
+      // 展示 id 不带 [1M]；映射回 CC Switch 原始 id 后再判断标记
+      if (hit) {
+        try {
+          const rawId = toCcSwitchModelId(id, models);
+          if (/\[1M\]$/i.test(rawId)) return 1000000;
+        } catch {}
+      }
+    } catch {}
+    if (/\[1M\]$/.test(id)) return 1000000;
+    const envWindow = Number(this.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS || 0);
+    if (envWindow > 0) return envWindow;
+    return Number(cliReported) > 0 ? Number(cliReported) : 0;
   }
 
   // ── 核心：一轮对话 ──────────────────────────────────
@@ -269,10 +537,21 @@ class ClaudeRpcClient {
   }) {
     let tid = threadId;
     if (!tid) ({ threadId: tid } = await this.startThread({ cwd: workspaceRoot }));
+    const rawModel = model || this.model;
     const st = this.threads.get(tid) || {
       ...(this.sessionStore?.getBackendSession(tid) || {}),
       cwd: workspaceRoot || this.cwd,
     };
+    // 飞书用的是 `5yuan/xxx` / `deepseek/xxx`；交给 CLI 前映射回 CC Switch 原始 id
+    const catalog = await this.loadCcSwitchModels();
+    const ccSwitchModelId = toCcSwitchModelId(rawModel, catalog);
+    st.modelId = ccSwitchModelId;
+    delete st.modelProvider;
+    // 先把窗口按 cc-switch 目录定下来（异步拉一次目录，有 5 分钟缓存）
+    try {
+      st.contextWindow = await this.contextWindowForModel(ccSwitchModelId);
+    } catch {}
+    this.threads.set(tid, st);
     st.resultFailed = false;
     const turnId = randomUUID();
 
@@ -303,11 +582,12 @@ class ClaudeRpcClient {
 
     const args = [...this.commandArgs, "-p", prompt,
       "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
-    const rawModel = model || this.model;
-    const m = normalizeModel(rawModel);
+    // 原样传给 CLI：带 ccs-claude-<渠道>--<模型> 前缀的 id 由 cc-switch 自己解码转发。
+    // 桥不许剥离/改写前缀——前缀就是路由，剥了就掉回默认渠道。
+    const m = ccSwitchModelId;
     if (m) args.push("--model", m);
     if (m !== String(rawModel || "").trim() && rawModel) {
-      this.log(`model "${rawModel}" → "${m}"（剥掉方括号后缀，否则 -p 会静默卡死）`);
+      this.log(`model "${rawModel}" → "${m}"（映射到 CC Switch 渠道 id）`);
     }
     const normalizedEffort = normalizeEffort(effort);
     if (normalizedEffort) args.push("--effort", normalizedEffort);
@@ -317,7 +597,8 @@ class ClaudeRpcClient {
     this.emit("turn/started", { threadId: tid, turnId });
 
     const child = spawn(this.command, args, {
-      cwd: st.cwd, env: this.env, stdio: ["ignore", "pipe", "pipe"],
+      // 环境原样继承：ANTHROPIC_BASE_URL 指向 cc-switch 本地代理，凭据由 cc-switch 管理。
+      cwd: st.cwd, env: { ...this.env }, stdio: ["ignore", "pipe", "pipe"],
     });
 
     let buf = "";
@@ -522,20 +803,37 @@ class ClaudeRpcClient {
         this.threads.set(threadId, st);
         this.persistBackendSession(threadId, st);
       }
-      // 用量与上下文窗口：Claude 在 result 里给 modelUsage[<model>].contextWindow，
-      // 这是卡片「📝 上下文 x/y (x%)」进度条的权威来源（assistant 事件里的 usage 常为 0）。
-      const mu = ev.modelUsage && typeof ev.modelUsage === "object"
-        ? Object.values(ev.modelUsage)[0]
-        : null;
+      // 用量与上下文窗口。
+      // 分母 contextWindow：取 inputTokens 最大的那条 modelUsage 条目。会话里可能同时有
+      // haiku 之类旁路模型（起标题/摘要）的条目，`Object.values()[0]` 会随机取到它的窗口。
+      const muList = ev.modelUsage && typeof ev.modelUsage === "object"
+        ? Object.values(ev.modelUsage).filter((m) => m && typeof m === "object")
+        : [];
+      const mu = muList.sort(
+        (a, b) => Number(b?.inputTokens || 0) - Number(a?.inputTokens || 0)
+      )[0] || null;
       const ctxWindow = Number(mu?.contextWindow || 0);
-      if (ctxWindow > 0) st.contextWindow = ctxWindow;
+      // 卡片分母：发消息时已经按 cc-switch 目录定好了（见 contextWindowForModel）。
+      // 那时还没拿到 CLI 报的值，这里只补空位——CLI 对 `ccs-claude-*` 这种它不认识
+      // 的名字会瞎猜窗口（实测给 5yuantoken 那条报了 1M，实际 265K），不能让它覆盖。
+      if (!st.contextWindow && ctxWindow > 0) st.contextWindow = ctxWindow;
       const ru = ev.usage || {};
       const inputTokens = Number(mu?.inputTokens ?? ru.input_tokens ?? 0);
       const outputTokens = Number(mu?.outputTokens ?? ru.output_tokens ?? 0);
-      if (inputTokens || outputTokens || ctxWindow) {
+      // 分子 totalTokens：必须用 transcript 里的单次真实用量，不能用上面的累计值，
+      // 否则一轮里每多一次工具调用就多算一份上下文（见 readLiveContextTokens）。
+      const liveContext = readLiveContextTokens(st.sessionId, st.cwd || this.cwd);
+      // transcript 偶尔读不到（首轮还没落盘 / 尾部窗口错位）：沿用上一轮的真实值。
+      // 绝不能退回 inputTokens+outputTokens——那是整轮累计，会虚高十倍，就是 10-09 那个 bug。
+      if (liveContext > 0) st.lastLiveContext = liveContext;
+      const totalTokens = st.lastLiveContext || (inputTokens + outputTokens);
+      if (inputTokens || outputTokens || ctxWindow || totalTokens) {
         this.emit("thread/tokenUsage/updated", {
           threadId,
-          tokenUsage: buildCardUsage({ inputTokens, outputTokens }, st.contextWindow || 0),
+          tokenUsage: buildCardUsage(
+            { inputTokens, outputTokens, totalTokens },
+            st.contextWindow || 0
+          ),
         });
       }
       if (ev.is_error) {
@@ -624,4 +922,12 @@ function extractText(input) {
   return input.text || "";
 }
 
-module.exports = { ClaudeRpcClient, CodexRpcClient: ClaudeRpcClient };
+module.exports = {
+  ClaudeRpcClient,
+  CodexRpcClient: ClaudeRpcClient,
+  bareModelName,
+  fetchCcSwitchModels,
+  parseCcSwitchModelId,
+  toCcSwitchModelId,
+  toDisplayModelId,
+};

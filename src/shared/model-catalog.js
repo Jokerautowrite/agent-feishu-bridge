@@ -42,20 +42,34 @@ function findModelByQuery(models, query) {
   if (!normalizedQuery || !Array.isArray(models)) {
     return null;
   }
-  const bareQuery = normalizedQuery.split("/").pop();
+  const bareQuery = bareModelId(normalizedQuery);
   const exact = models.find((item) => {
     const modelName = normalizeText(item?.model).toLowerCase();
     const idName = normalizeText(item?.id).toLowerCase();
     return modelName === normalizedQuery || idName === normalizedQuery;
   });
   if (exact) return exact;
-  return models.find((item) => {
+  const bareMatches = models.filter((item) => {
     const modelName = normalizeText(item?.model).toLowerCase();
     const idName = normalizeText(item?.id).toLowerCase();
-    const bareModel = modelName.split("/").pop();
-    const bareId = idName.split("/").pop();
+    const bareModel = bareModelId(modelName);
+    const bareId = bareModelId(idName);
     return bareModel === bareQuery || bareId === bareQuery;
-  }) || null;
+  });
+  return bareMatches.find((item) => item?.isDefault) || bareMatches[0] || null;
+}
+
+/**
+ * 去掉渠道前缀后的裸模型名，给「用裸名也能选中」的匹配用。
+ *   ccs-claude-5yuantoken--deepseek-flash[1M] → deepseek-flash
+ *   5yuantoken/deepseek-v4-flash              → deepseek-v4-flash
+ * cc-switch 的 Claude 聚合 id 用 `--` 分隔渠道和模型，Codex 的用 `/`，两种都认。
+ */
+function bareModelId(value) {
+  const raw = normalizeText(value).replace(/\[[^\]]*\]\s*$/, "").trim();
+  const dashed = raw.lastIndexOf("--");
+  if (dashed >= 0) return raw.slice(dashed + 2).trim();
+  return raw.split("/").pop();
 }
 
 function normalizeModelCatalog(models) {
@@ -181,6 +195,7 @@ function parseOpenCodeXModelCatalog(response, currentModel) {
 }
 
 module.exports = {
+  bareModelId,
   extractModelCatalogFromListResponse,
   parseOpenCodeXModelCatalog,
   findModelByQuery,

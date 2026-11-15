@@ -8,6 +8,7 @@
  */
 const assert = require("node:assert/strict");
 const { loadAvailableModels, showStatusPanel } = require("../src/domain/workspace/workspace-service");
+const { findModelByQuery } = require("../src/shared/model-catalog");
 
 function createRuntime({ updatedAt, listModels, config = {} }) {
   let savedCatalog = null;
@@ -93,11 +94,29 @@ async function testStatusPanelTriggersLiveRefresh() {
   assert.equal(runtime.panelSent, true);
 }
 
+function testBareModelQueryPrefersDefaultNamespace() {
+  const models = [
+    { id: "deepseek/deepseek-flash", model: "deepseek/deepseek-flash", isDefault: false },
+    { id: "5yuan/deepseek-flash", model: "5yuan/deepseek-flash", isDefault: true },
+  ];
+  assert.equal(
+    findModelByQuery(models, "deepseek-flash")?.model,
+    "5yuan/deepseek-flash",
+    "bare model queries must prefer the backend default when namespaced models collide"
+  );
+  assert.equal(
+    findModelByQuery(models, "deepseek/deepseek-flash")?.model,
+    "deepseek/deepseek-flash",
+    "fully qualified model queries must remain exact"
+  );
+}
+
 async function main() {
   await testFreshCacheSkipsBackend();
   await testStaleCacheRefreshesLive();
   await testFailureFallsBackToCache();
   await testStatusPanelTriggersLiveRefresh();
+  testBareModelQueryPrefersDefaultNamespace();
   console.log("model catalog refresh fixtures ok");
 }
 

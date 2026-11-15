@@ -1,5 +1,8 @@
 const assert = require("assert");
+const fs = require("node:fs");
+const path = require("node:path");
 const {
+  getBackendCapabilities,
   listSupportedBackends,
   loadBackendClient,
   resolveConfiguredBackend,
@@ -15,5 +18,22 @@ assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "GROK" }), "
 assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "GEMINI" }), "gemini");
 assert.strictEqual(resolveConfiguredBackend({ CLAUDE_BRIDGE_BACKEND: "true" }), "claude");
 assert.throws(() => resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "unknown" }), /Unsupported agent backend/);
+assert.deepStrictEqual(getBackendCapabilities("codex"), {
+  modelCatalogSource: "codex-app-server",
+  opencodexModelFallback: true,
+});
+assert.deepStrictEqual(getBackendCapabilities("chuang"), {
+  modelCatalogSource: "chuang-app-server",
+  opencodexModelFallback: false,
+});
+assert.deepStrictEqual(getBackendCapabilities("claude"), {
+  modelCatalogSource: "cc-switch",
+  opencodexModelFallback: false,
+});
+assert.throws(() => getBackendCapabilities("unknown"), /Unsupported agent backend/);
+assert.ok(
+  !fs.existsSync(path.join(__dirname, "..", "src", "shared", "model-upstreams.js")),
+  "the bridge must not maintain a global model routing registry"
+);
 
 console.log("Backend registry tests passed.");

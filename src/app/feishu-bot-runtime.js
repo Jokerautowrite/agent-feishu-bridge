@@ -2,9 +2,14 @@ const { readConfig } = require("../infra/config/config");
 const { SessionStore } = require("../infra/storage/session-store");
 // 后端可切：统一由 src/infra/backend-registry.js 注册并通过 AGENT_BRIDGE_BACKEND 选择。
 // 兼容旧变量：OPENCODE_BRIDGE_BACKEND / CHUANG_BRIDGE_BACKEND / CLAUDE_BRIDGE_BACKEND
-const { loadBackendClient, resolveConfiguredBackend } = require("../infra/backend-registry");
+const {
+  getBackendCapabilities,
+  loadBackendClient,
+  resolveConfiguredBackend,
+} = require("../infra/backend-registry");
 const AGENT_BRIDGE_BACKEND = resolveConfiguredBackend(process.env);
 const CodexRpcClient = loadBackendClient(AGENT_BRIDGE_BACKEND);
+const AGENT_BRIDGE_CAPABILITIES = getBackendCapabilities(AGENT_BRIDGE_BACKEND);
 const {
   buildCardResponse,
   buildCardToast,
@@ -308,7 +313,7 @@ class FeishuBotRuntime {
       cliError = error;
       models = [];
     }
-    if (!models.length) {
+    if (!models.length && AGENT_BRIDGE_CAPABILITIES.opencodexModelFallback) {
       const openCodexUrl = (
         this.config.opencodexModelsUrl
         || process.env.OPENCODEX_MODELS_URL
@@ -337,6 +342,10 @@ class FeishuBotRuntime {
         }
         console.warn(`[codex-im] model catalog refresh unavailable; using cached catalog: ${error.message}`);
       }
+    }
+    if (!models.length && Array.isArray(cachedCatalog?.models) && cachedCatalog.models.length) {
+      models = cachedCatalog.models;
+      console.warn("[codex-im] model catalog unavailable; using cached catalog");
     }
     if (!models.length) {
       throw new Error("model/list returned no models at startup");

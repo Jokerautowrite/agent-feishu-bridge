@@ -19,7 +19,7 @@ src/domain/
   Workspace, thread, attachment, approval, and session behavior
 
 src/infra/
-  Feishu SDK adapter, Codex RPC client, config, storage
+  Feishu SDK adapter, Agent backend adapters, config, storage
 
 src/presentation/
   Feishu card and message rendering
@@ -51,6 +51,12 @@ Examples of private extensions:
 - Organization-specific dashboards.
 
 ## Extension Direction
+
+Backend adapters follow the contract in
+[BACKEND_ADAPTERS.md](BACKEND_ADAPTERS.md). The bridge displays the model
+catalog reported by the selected Agent and passes the selected identifier back
+unchanged. It does not proxy model traffic or maintain a second set of provider
+credentials.
 
 Future extension points should prefer explicit hooks:
 

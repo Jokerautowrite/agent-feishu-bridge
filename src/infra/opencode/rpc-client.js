@@ -104,13 +104,15 @@ function normalizeModelId(m) {
   return s.replace(/\[[^\]]*\]\s*$/, "").trim();
 }
 
-// config.model 是 "provider/model" 形式（如 "5yuantoken/deepseek-v4-flash"），
-// 而 provider 里列出的模型都是裸名。统一剥掉首个 provider 段，避免列表里出现
-// "5yuantoken/deepseek-v4-flash" 这种带前缀的异类（模型 id 自身含 "/" 时保留其余段）。
-function bareModelId(m) {
-  const s = normalizeModelId(m);
-  const i = s.indexOf("/");
-  return i >= 0 ? s.slice(i + 1) : s;
+function splitQualifiedModelId(m) {
+  const id = normalizeModelId(m);
+  const i = id.indexOf("/");
+  if (i <= 0 || i === id.length - 1) return null;
+  return {
+    id,
+    providerID: id.slice(0, i),
+    modelID: id.slice(i + 1),
+  };
 }
 
 function extractTextFromParts(parts) {
@@ -455,7 +457,16 @@ class OpencodeRpcClient {
     this.configFetched = true;
     const models = [];
     const seen = new Set();
-    const configured = bareModelId(config?.model || "");
+    const providers = config?.provider || {};
+    let configured = normalizeModelId(config?.model || "");
+    if (configured && !splitQualifiedModelId(configured)) {
+      for (const [providerId, provider] of Object.entries(providers)) {
+        if (provider?.models?.[configured]) {
+          configured = `${providerId}/${configured}`;
+          break;
+        }
+      }
+    }
     const push = (id) => {
       const n = normalizeModelId(id);
       if (n && !seen.has(n)) {
@@ -470,20 +481,71 @@ class OpencodeRpcClient {
       }
     };
     if (configured) push(configured);
-    // 从 provider 配置里收集模型名
-    const providers = config?.provider || {};
-    for (const provider of Object.values(providers)) {
+    // 飞书的模型 ID 必须带渠道前缀，避免 5yuan 与官方 DeepSeek 同名模型
+    // 在列表里无法区分，也防止切换时静默落到错误渠道。
+    for (const [providerId, provider] of Object.entries(providers)) {
       const modelsById = provider?.models || {};
       for (const modelId of Object.keys(modelsById)) {
-        push(modelId);
+        push(`${providerId}/${modelId}`);
       }
     }
     // 保底：如果上面什么都没解析出来，给一个占位
     if (!models.length) {
-      push(normalizeModelId(configured) || "zen-cpa/deepseek-v4-flash");
+      push(configured || "5yuan/deepseek-v4-flash");
     }
     const data = models;
     return { data, result: { data }, models: data };
+  }
+
+  async loadConfig() {
+    if (this.configCache) return this.configCache;
+    const resp = await fetch(`${this.serverUrl}/config`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
+    if (!resp.ok) {
+      throw new Error(`opencode config unavailable: HTTP ${resp.status}`);
+    }
+    this.configCache = await resp.json();
+    this.configFetched = true;
+    return this.configCache;
+  }
+
+  async resolveModelSelection(model) {
+    const requested = normalizeModelId(model);
+    if (!requested) return null;
+    const config = await this.loadConfig();
+    const providers = config?.provider || {};
+    const qualified = splitQualifiedModelId(requested);
+    if (qualified) {
+      const provider = providers[qualified.providerID];
+      const available = provider?.models || {};
+      if (Object.keys(providers).length && (!provider || !available[qualified.modelID])) {
+        throw new Error(`OpenCode 模型不存在：${qualified.id}`);
+      }
+      return { providerID: qualified.providerID, modelID: qualified.modelID };
+    }
+
+    const matches = [];
+    for (const [providerID, provider] of Object.entries(providers)) {
+      for (const modelID of Object.keys(provider?.models || {})) {
+        if (modelID === requested) {
+          matches.push({ id: `${providerID}/${modelID}`, providerID, modelID });
+        }
+      }
+    }
+    if (!matches.length) {
+      throw new Error(`OpenCode 模型不存在：${requested}`);
+    }
+    const configured = normalizeModelId(config?.model || "");
+    const defaultMatch = matches.find((item) => item.id === configured);
+    if (defaultMatch) return { providerID: defaultMatch.providerID, modelID: defaultMatch.modelID };
+    const configuredProvider = splitQualifiedModelId(configured)?.providerID || "";
+    const sameProvider = matches.find((item) => item.providerID === configuredProvider);
+    if (sameProvider) return { providerID: sameProvider.providerID, modelID: sameProvider.modelID };
+    if (matches.length === 1) {
+      return { providerID: matches[0].providerID, modelID: matches[0].modelID };
+    }
+    throw new Error(
+      `OpenCode 模型名有歧义：${requested}，请使用完整名称：${matches.map((item) => item.id).join("、")}`
+    );
   }
 
   // ── 模型上下文窗口：从 /config 的 limit.context 解析 ──
@@ -537,6 +599,7 @@ class OpencodeRpcClient {
     effort = null,
     workspaceRoot = "",
   }) {
+    const modelSelection = await this.resolveModelSelection(model);
     let tid = threadId;
     let st = this.threads.get(tid);
     if (!tid || !st) {
@@ -622,7 +685,9 @@ class OpencodeRpcClient {
 
     // 发起请求（异步，事件从 SSE 流回来）。POST 失败自动重试（postWithRetry），
     // 重试仍失败且 SSE 已开始流 → 消息其实已送达，不致命；否则 fail。
-    const respPromise = postWithRetry(`${this.serverUrl}/session/${sessionId}/message`, { parts })
+    const body = { parts };
+    if (modelSelection) body.model = modelSelection;
+    const respPromise = postWithRetry(`${this.serverUrl}/session/${sessionId}/message`, body)
       .catch((err) => {
         if (!run.settled && run.sawText) {
           this.log(`POST failed but SSE flowing: ${err.message}`);

@@ -1,12 +1,45 @@
 const BACKENDS = Object.freeze({
-  codex: { modulePath: "./codex/rpc-client", exportName: "CodexRpcClient" },
-  opencode: { modulePath: "./opencode/rpc-client", exportName: "OpenCodeRpcClient" },
-  claude: { modulePath: "./claude/rpc-client", exportName: "ClaudeRpcClient" },
-  chuang: { modulePath: "./chuang/rpc-client", exportName: "ChuangRpcClient" },
-  openclaw: { modulePath: "./openclaw/rpc-client", exportName: "OpenClawRpcClient" },
-  hermes: { modulePath: "./hermes/rpc-client", exportName: "HermesRpcClient" },
-  grok: { modulePath: "./grok/rpc-client", exportName: "GrokRpcClient" },
-  gemini: { modulePath: "./gemini/rpc-client", exportName: "GeminiRpcClient" },
+  codex: {
+    modulePath: "./codex/rpc-client",
+    exportName: "CodexRpcClient",
+    modelCatalogSource: "codex-app-server",
+    opencodexModelFallback: true,
+  },
+  opencode: {
+    modulePath: "./opencode/rpc-client",
+    exportName: "OpenCodeRpcClient",
+    modelCatalogSource: "opencode-server-config",
+  },
+  claude: {
+    modulePath: "./claude/rpc-client",
+    exportName: "ClaudeRpcClient",
+    modelCatalogSource: "cc-switch",
+  },
+  chuang: {
+    modulePath: "./chuang/rpc-client",
+    exportName: "ChuangRpcClient",
+    modelCatalogSource: "chuang-app-server",
+  },
+  openclaw: {
+    modulePath: "./openclaw/rpc-client",
+    exportName: "OpenClawRpcClient",
+    modelCatalogSource: "openclaw-cli",
+  },
+  hermes: {
+    modulePath: "./hermes/rpc-client",
+    exportName: "HermesRpcClient",
+    modelCatalogSource: "hermes-config",
+  },
+  grok: {
+    modulePath: "./grok/rpc-client",
+    exportName: "GrokRpcClient",
+    modelCatalogSource: "grok-cli",
+  },
+  gemini: {
+    modulePath: "./gemini/rpc-client",
+    exportName: "GeminiRpcClient",
+    modelCatalogSource: "gemini-config",
+  },
 });
 
 const LEGACY_BACKEND_ENV = Object.freeze({
@@ -36,6 +69,14 @@ function resolveConfiguredBackend(env = process.env) {
   return "codex";
 }
 
+function getBackendCapabilities(backend) {
+  const definition = BACKENDS[normalizeBackend(backend)];
+  return Object.freeze({
+    modelCatalogSource: definition.modelCatalogSource,
+    opencodexModelFallback: definition.opencodexModelFallback === true,
+  });
+}
+
 function loadBackendClient(backend) {
   const normalized = normalizeBackend(backend);
   const definition = BACKENDS[normalized];
@@ -49,6 +90,7 @@ function loadBackendClient(backend) {
 
 module.exports = {
   BACKENDS,
+  getBackendCapabilities,
   listSupportedBackends,
   loadBackendClient,
   normalizeBackend,

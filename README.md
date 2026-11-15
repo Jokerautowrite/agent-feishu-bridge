@@ -301,7 +301,7 @@ src/shared/          通用解析与格式化工具
 scripts/             测试、隐私扫描和发布检查
 ```
 
-新增 Agent 后端时，实现与现有 RPC client 一致的桥接接口，并在 `src/infra/backend-registry.js` 注册。适配器应把后端事件转换为桥的线程、回合、消息、工具和 token 事件，不要让后端差异侵入飞书业务层。
+新增 Agent 后端时，实现与现有 RPC client 一致的桥接接口，并在 `src/infra/backend-registry.js` 注册。适配器的模型目录应读取用户现有的 Agent / provider 配置，选中的模型 ID 原样传回后端；桥不保存模型密钥，也不代理模型请求。完整契约见 [docs/BACKEND_ADAPTERS.md](docs/BACKEND_ADAPTERS.md)。
 
 ## 安全边界
 
