@@ -179,7 +179,7 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: "当前线程还有任务在运行。请先等待完成，或发送 `/stop` 中断后再发新消息。",
+      text: buildActiveTurnBusyNotice(runtime, threadId),
     });
     return;
   }
@@ -527,9 +527,40 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
   await runtime.sendInfoCardMessage({
     chatId: normalized.chatId,
     replyToMessageId: normalized.messageId,
-    text: "已把这条消息作为“引导”交给正在运行的任务，会按新要求调整，不会重开任务。",
+    text: buildActiveTurnSteerNotice(runtime, threadId),
     kind: "progress",
   });
+}
+
+function buildActiveTurnSteerNotice(runtime, threadId) {
+  const startedAt = runtime.activeTurnStartedAtByThreadId?.get?.(threadId);
+  const elapsed = formatActiveTurnElapsed(startedAt);
+  const timing = elapsed ? `当前任务已运行 ${elapsed}，` : "";
+  return `${timing}已把这条消息作为“引导”交给正在运行的任务，会按新要求调整，不会重开任务。`;
+}
+
+function buildActiveTurnBusyNotice(runtime, threadId) {
+  const startedAt = runtime.activeTurnStartedAtByThreadId?.get?.(threadId);
+  const elapsed = formatActiveTurnElapsed(startedAt);
+  const timing = elapsed ? `当前任务已运行 ${elapsed}。` : "";
+  return `${timing}当前线程还有任务在运行。请先等待完成，或发送 \`/stop\` 中断后再发新消息。`;
+}
+
+function formatActiveTurnElapsed(startedAt) {
+  const started = Number(startedAt || 0);
+  if (!started || !Number.isFinite(started)) {
+    return "";
+  }
+  const total = Math.max(0, Math.round((Date.now() - started) / 1000));
+  if (total < 60) {
+    return `${total} 秒`;
+  }
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes < 60) {
+    return `${minutes} 分 ${String(seconds).padStart(2, "0")} 秒`;
+  }
+  return `${Math.floor(minutes / 60)} 小时 ${String(minutes % 60).padStart(2, "0")} 分`;
 }
 
 /**

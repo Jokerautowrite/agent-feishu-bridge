@@ -75,6 +75,7 @@ async function testRunningTurnMessagesAreSerializedAsSteering() {
   assert.equal(cards.length, 2);
   assert.ok(cards.every((card) => card.kind === "progress"));
   assert.ok(cards.every((card) => card.text.includes("作为“引导”")));
+  assert.ok(cards.every((card) => card.text.includes("当前任务已运行")));
   assert.equal(runtime.turnSteerQueueByThreadId.size, 0);
 }
 
@@ -106,6 +107,7 @@ function createRuntime({
       activeTurnFollowUpMode,
     },
     activeTurnIdByThreadId: new Map([[threadId, "turn-1"]]),
+    activeTurnStartedAtByThreadId: new Map([[threadId, Date.now() - 72000]]),
     pendingApprovalByThreadId: new Map(),
     codex: { steerTurn },
     dispatchTextCommand: async () => false,
