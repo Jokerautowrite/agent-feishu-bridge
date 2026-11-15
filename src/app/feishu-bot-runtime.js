@@ -89,6 +89,7 @@ class FeishuBotRuntime {
       codexCommand: config.codexCommand,
       appServerProfile: config.codexAppServerProfile,
       extraModels: config.extraCodexModels,
+      modelDisplayPrefix: config.modelDisplayPrefix,
       logLevel: config.logLevel,
       requestTimeoutMs: config.codexRpcTimeoutMs,
       turnStartTimeoutMs: config.codexTurnStartTimeoutMs,

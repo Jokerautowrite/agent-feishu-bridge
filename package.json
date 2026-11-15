@@ -68,6 +68,7 @@
     "test:directives": "node ./scripts/test-outbound-directives.js",
     "test:command-docs": "node ./scripts/test-command-docs.js",
     "test:backend-registry": "node ./scripts/test-backend-registry.js",
+    "test:codex-model-prefix": "node ./scripts/test-codex-model-prefix.js",
     "test:bridge-message-context": "node ./scripts/test-bridge-message-context.js",
     "test:openclaw-adapter": "node ./scripts/test-openclaw-adapter.js",
     "test:hermes-adapter": "node ./scripts/test-hermes-adapter.js",
@@ -86,7 +87,7 @@
     "test:group-authz": "node ./scripts/test-group-authz.js",
     "privacy:scan": "node ./scripts/privacy-scan.js",
     "pack:dry-run": "npm pack --dry-run",
-    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:codex-context-progress && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
+    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:codex-context-progress && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
     "test:approval-resolution": "node ./scripts/test-approval-resolution.js && node ./scripts/test-interactions.js && node ./scripts/test-opencode-steer-failure.js"
   },
   "dependencies": {

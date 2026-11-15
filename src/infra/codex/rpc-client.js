@@ -19,6 +19,7 @@ class CodexRpcClient {
     codexCommand = "",
     appServerProfile = "",
     extraModels = [],
+    modelDisplayPrefix = "",
     logLevel = "normal",
     requestTimeoutMs = 45000,
     turnStartTimeoutMs = 60000,
@@ -29,6 +30,7 @@ class CodexRpcClient {
     this.codexCommand = codexCommand || resolveDefaultCodexCommand(env);
     this.appServerProfile = normalizeNonEmptyString(appServerProfile);
     this.extraModels = normalizeModelIds(extraModels);
+    this.modelDisplayPrefix = normalizeModelDisplayPrefix(modelDisplayPrefix);
     this.logLevel = normalizeLogLevel(logLevel);
     this.requestTimeoutMs = requestTimeoutMs;
     this.turnStartTimeoutMs = turnStartTimeoutMs;
@@ -255,7 +257,7 @@ class CodexRpcClient {
         buildTurnStartParams({
           threadId,
           input,
-          model,
+          model: toBackendModel(model, this.modelDisplayPrefix),
           effort,
           accessMode,
           workspaceRoot,
@@ -289,6 +291,10 @@ class CodexRpcClient {
       expectedTurnId: normalizedExpectedTurnId,
       input,
     };
+    const normalizedModel = normalizeNonEmptyString(arguments[0]?.model);
+    if (normalizedModel) {
+      params.model = toBackendModel(normalizedModel, this.modelDisplayPrefix);
+    }
     const normalizedClientUserMessageId = normalizeNonEmptyString(clientUserMessageId);
     if (normalizedClientUserMessageId) {
       params.clientUserMessageId = normalizedClientUserMessageId;
@@ -318,10 +324,6 @@ class CodexRpcClient {
 
   async listModels() {
     const response = await this.sendRequest("model/list", {});
-    if (!this.extraModels.length) {
-      return response;
-    }
-
     const data = Array.isArray(response?.result?.data)
       ? response.result.data
       : Array.isArray(response?.data)
@@ -331,10 +333,8 @@ class CodexRpcClient {
     const extra = this.extraModels
       .filter((model) => !known.has(model.toLowerCase()))
       .map((model) => ({ id: model, model, displayName: model }));
-    if (!extra.length) {
-      return response;
-    }
-    const merged = [...data, ...extra];
+    const merged = mergeModelCatalog(data, extra)
+      .map((model) => withDisplayPrefix(model, this.modelDisplayPrefix));
     if (Array.isArray(response?.result?.data)) {
       return { ...response, result: { ...response.result, data: merged } };
     }
@@ -643,6 +643,55 @@ function normalizeModelIds(models) {
   return result;
 }
 
+function normalizeModelDisplayPrefix(value) {
+  return normalizeNonEmptyString(value).replace(/\/+$/, "");
+}
+
+function withDisplayPrefix(model, prefix) {
+  if (!prefix || !model || typeof model !== "object") {
+    return model;
+  }
+  const rawModel = normalizeNonEmptyString(model.model || model.id);
+  if (!rawModel) {
+    return model;
+  }
+  const prefixWithSlash = `${prefix}/`;
+  const alreadyPrefixed = rawModel.startsWith(prefixWithSlash);
+  const displayId = alreadyPrefixed ? rawModel : `${prefixWithSlash}${rawModel}`;
+  return {
+    ...model,
+    id: displayId,
+    model: displayId,
+  };
+}
+
+function mergeModelCatalog(data, extra) {
+  const merged = [];
+  const seen = new Set();
+  for (const model of [...(Array.isArray(data) ? data : []), ...(Array.isArray(extra) ? extra : [])]) {
+    const id = normalizeNonEmptyString(model?.model || model?.id);
+    const key = id.toLowerCase();
+    if (!id || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    merged.push(model);
+  }
+  return merged;
+}
+
+function toBackendModel(model, prefix) {
+  const normalized = normalizeNonEmptyString(model);
+  const normalizedPrefix = normalizeModelDisplayPrefix(prefix);
+  if (!normalized || !normalizedPrefix) {
+    return normalized;
+  }
+  const prefixWithSlash = `${normalizedPrefix}/`;
+  return normalized.startsWith(prefixWithSlash)
+    ? normalized.slice(prefixWithSlash.length)
+    : normalized;
+}
+
 function buildStartThreadParams(cwd) {
   const normalizedCwd = normalizeNonEmptyString(cwd);
   return normalizedCwd ? { cwd: normalizedCwd } : {};
@@ -766,4 +815,6 @@ module.exports = {
   logCodexInboundMessage,
   logCodexOutboundMessage,
   shouldLogCodexTraffic,
+  toBackendModel,
+  withDisplayPrefix,
 };

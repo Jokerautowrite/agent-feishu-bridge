@@ -60,6 +60,7 @@ function readConfig() {
     codexAppServerProfile: readEnv("CODEX_IM_CODEX_APP_SERVER_PROFILE"),
     defaultCodexModel: readEnv("CODEX_IM_DEFAULT_CODEX_MODEL"),
     extraCodexModels: readListEnv(readCompatEnv("AGENT_BRIDGE_EXTRA_CODEX_MODELS")),
+    modelDisplayPrefix: readEnv("AGENT_BRIDGE_MODEL_DISPLAY_PREFIX"),
     defaultCodexEffort: readEnv("CODEX_IM_DEFAULT_CODEX_EFFORT"),
     // 模型目录缓存有效期（毫秒）；0 = 每次使用都实时拉取（默认）。
     // 需要减少后端调用时可显式调大，例如 300000 = 5 分钟缓存。

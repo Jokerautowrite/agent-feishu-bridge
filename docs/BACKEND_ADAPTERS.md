@@ -67,6 +67,12 @@ The adapter therefore does a lossless two-way mapping inside
 It does not read the cc-switch database, does not call any provider's upstream
 `/models`, and holds no provider keys of its own.
 
+Codex can present its app-server catalog with one display prefix from
+`AGENT_BRIDGE_MODEL_DISPLAY_PREFIX`. The selected `<prefix>/<model>` identifier
+is converted back to the bare app-server model immediately before `turn/start`
+or `turn/steer`. Only the configured prefix is stripped; a different provider
+prefix is passed through unchanged.
+
 ## Registration
 
 Register the adapter in `src/infra/backend-registry.js`:

@@ -7,6 +7,7 @@ const keys = [
   "AGENT_BRIDGE_ATTACHMENT_EXPORT_DIR", "CODEX_IM_ATTACHMENT_EXPORT_DIR",
   "AGENT_BRIDGE_GROUP_SENDER_ALLOWLIST", "CODEX_IM_GROUP_SENDER_ALLOWLIST",
   "AGENT_BRIDGE_DELIVERY_LEDGER_NAMESPACE", "CODEX_IM_DELIVERY_LEDGER_NAMESPACE",
+  "AGENT_BRIDGE_MODEL_DISPLAY_PREFIX",
 ];
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 try {
@@ -41,6 +42,13 @@ try {
     "new env prefix wins over legacy prefix"
   );
   assert.strictEqual(readConfig().deliveryLedgerNamespace, "");
+  assert.strictEqual(readConfig().modelDisplayPrefix, "");
+  process.env.AGENT_BRIDGE_MODEL_DISPLAY_PREFIX = "5yuan/";
+  assert.strictEqual(
+    readConfig().modelDisplayPrefix,
+    "5yuan/",
+    "the adapter normalizes trailing slashes; config preserves the raw setting"
+  );
   process.env.AGENT_BRIDGE_DELIVERY_LEDGER_NAMESPACE = "claude";
   assert.strictEqual(readConfig().deliveryLedgerNamespace, "claude");
   process.env.CODEX_IM_DELIVERY_LEDGER_NAMESPACE = "legacy";
