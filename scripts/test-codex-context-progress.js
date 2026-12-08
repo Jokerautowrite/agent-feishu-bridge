@@ -51,7 +51,7 @@ async function main() {
   assert.equal(refreshed.length, 1, "unchanged usage must not enqueue duplicate refreshes");
 
   // Public summary deltas are not agentMessage deltas: dropping them freezes
-  // progress while the backend is working. Never subscribe to private textDelta.
+  // progress while the backend is working.
   for (const delta of ["Checking ", "the files"]) {
     handleCodexMessage(runtime, {
       method: "item/reasoning/summaryTextDelta",

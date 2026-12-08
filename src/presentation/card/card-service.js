@@ -20,6 +20,7 @@ const {
 } = require("./builders");
 
 const CARDKIT_STREAMING_ELEMENT_ID = "streaming_content";
+const CARDKIT_STREAMING_MAX_AGE_MS = 7.5 * 60 * 1000;
 const CARDKIT_BODY_MAX_BYTES = 16 * 1024;
 const CARD_ACTION_DEDUPE_WINDOW_MS = 2000;
 const cardActionLastSeen = new Map();
@@ -520,18 +521,24 @@ async function upsertAssistantReplyCard(
       startedAt: Date.now(),
       cardKitCardId: "",
       cardKitSequence: 0,
+      cardKitGeneration: 0,
       cardKitLastStreamedText: "",
       cardKitLastStatusSignature: "",
       fallbackUsed: false,
     };
   }
 
-  if (resetText) {
+  // A late progress label may replace another label, never accumulated output.
+  if (mode === "progress" && (isTerminalReply(existing) || (existing.answerText && !existing.showingProgress))) {
+    return;
+  }
+  if (resetText && existing.showingProgress) {
     existing.text = "";
     existing.answerText = "";
   }
   if (typeof text === "string" && text.length > 0) {
     applyAssistantReplyText(existing, text, mode);
+    existing.showingProgress = mode === "progress";
   }
   existing.chatId = chatId;
   existing.replyToMessageId = runtime.pendingChatContextByThreadId.get(threadId)?.messageId || existing.replyToMessageId || "";
@@ -667,7 +674,9 @@ async function scheduleReplyCardFlush(runtime, runKey, { immediate = false } = {
   }
 
   const timer = setTimeout(() => {
+    if (runtime.replyFlushTimersByRunKey.get(runKey) !== timer) return;
     runtime.replyFlushTimersByRunKey.delete(runKey);
+    if (runtime.replyCardByRunKey.get(runKey) !== entry) return;
     enqueueReplyCardFlush(runtime, runKey).catch((error) => {
       console.error(`[codex-im] failed to flush reply card: ${error.message}`);
     });
@@ -691,9 +700,11 @@ async function flushReplyCard(runtime, runKey) {
   }
 
   if (shouldUseCardKitReply(runtime, entry)) {
+    let finish;
     try {
-      return await flushCardKitReplyCard(runtime, runKey, entry);
+      finish = await flushCardKitReplyCard(runtime, runKey, entry);
     } catch (error) {
+      if (runtime.replyCardByRunKey.get(runKey) !== entry) return;
       const openUntil = openCardKitCircuit(runtime, error);
       const cooldownText = openUntil > Date.now()
         ? `; CardKit paused for ${Math.ceil((openUntil - Date.now()) / 1000)}s`
@@ -706,6 +717,9 @@ async function flushReplyCard(runtime, runKey) {
       entry.cardKitCardId = "";
       runtime.setReplyCardEntry(runKey, entry);
     }
+    // A failed continuation message is not a CardKit entity failure. Keep the
+    // final card and its receipt so a retry can resume at the unsent chunk.
+    if (!entry.fallbackUsed) return finish?.();
   }
 
   return flushLegacyReplyCard(runtime, runKey, entry);
@@ -720,7 +734,13 @@ function shouldUseCardKitReply(runtime, entry, now = Date.now()) {
   );
 }
 
+function isCardKitStreamingTimeout(error) {
+  return [error?.code, error?.response?.data?.code].some((code) => String(code) === "200850")
+    || /\b200850\b/.test(String(error?.message || ""));
+}
+
 function openCardKitCircuit(runtime, error, now = Date.now()) {
+  if (isCardKitStreamingTimeout(error)) return 0;
   const cooldownMs = Number(runtime?.config?.cardKitFailureCooldownMs || 0);
   runtime.cardKitCircuitLastReason = String(error?.message || "unknown CardKit error").slice(0, 240);
   runtime.cardKitCircuitOpenUntil = Number.isFinite(cooldownMs) && cooldownMs > 0
@@ -729,105 +749,160 @@ function openCardKitCircuit(runtime, error, now = Date.now()) {
   return runtime.cardKitCircuitOpenUntil;
 }
 
-async function flushCardKitReplyCard(runtime, runKey, entry) {
-  const adapter = runtime.requireFeishuAdapter();
-  if (!entry.cardKitCardId) {
-    const initialContent = buildCardKitStreamingContent(entry);
-    const initialStatusSignature = buildCardKitStatusSignature(runtime, runKey, entry);
-    const cardId = await adapter.createCardEntity({
-      card: buildCardKitStreamingCard(runtime, runKey, entry, { content: initialContent }),
-    });
-    entry.cardKitCardId = cardId;
-    entry.cardKitSequence = 0;
-    entry.cardKitLastStreamedText = initialContent;
-    entry.cardKitLastStatusSignature = initialStatusSignature;
+function isTerminalReply(entry) {
+  return entry.state === "completed" || entry.state === "failed";
+}
 
-    const response = await adapter.sendCardByCardId({
+// A flush owns the current (run, card, generation). A disposed/rebound run or
+// a replaced card must not be changed by a late acknowledgment or error.
+function guardCardKitGeneration(runtime, runKey, entry) {
+  const { cardKitCardId, cardKitGeneration } = entry;
+  return () => runtime.replyCardByRunKey.get(runKey) === entry
+    && entry.cardKitCardId === cardKitCardId
+    && entry.cardKitGeneration === cardKitGeneration;
+}
+
+async function sendCardKitReply(runtime, runKey, entry, card) {
+  const adapter = runtime.requireFeishuAdapter();
+  const isCurrent = guardCardKitGeneration(runtime, runKey, entry);
+  const createdAt = Date.now();
+  let cardId;
+  let response;
+  try {
+    cardId = await adapter.createCardEntity({ card });
+    if (!isCurrent()) return;
+    response = await adapter.sendCardByCardId({
       chatId: entry.chatId,
       cardId,
       replyToMessageId: entry.replyToMessageId,
     });
-    entry.messageId = codexMessageUtils.extractCreatedMessageId(response);
-    if (!entry.messageId) {
-      throw new Error("Feishu CardKit send did not return message_id");
-    }
-    runtime.setReplyCardEntry(runKey, entry);
-    runtime.clearPendingReactionForThread(entry.threadId).catch((error) => {
-      console.error(`[codex-im] failed to clear pending reaction after CardKit card: ${error.message}`);
-    });
+  } catch (error) {
+    if (!isCurrent()) return;
+    throw error;
   }
+  if (!isCurrent()) return;
+  const messageId = codexMessageUtils.extractCreatedMessageId(response);
+  if (!messageId) throw new Error("Feishu CardKit send did not return message_id");
 
-  if (entry.state === "completed" || entry.state === "failed") {
-    await finalizeCardKitReply(runtime, entry);
-    runtime.disposeReplyRunState(runKey, entry.threadId);
-    return { providerReceipt: entry.messageId };
-  }
-
-  const content = buildCardKitStreamingContent(entry);
-  const statusSignature = buildCardKitStatusSignature(runtime, runKey, entry);
-  if (statusSignature !== entry.cardKitLastStatusSignature) {
-    entry.cardKitSequence += 1;
-    await adapter.updateCardKitCard({
-      cardId: entry.cardKitCardId,
-      card: buildCardKitStreamingCard(runtime, runKey, entry, { content }),
-      sequence: entry.cardKitSequence,
-    });
-    entry.cardKitLastStreamedText = content;
-    entry.cardKitLastStatusSignature = statusSignature;
-    runtime.setReplyCardEntry(runKey, entry);
-    return;
-  }
-
-  if (content === entry.cardKitLastStreamedText) {
-    return;
-  }
-  entry.cardKitSequence += 1;
-  await adapter.streamCardContent({
-    cardId: entry.cardKitCardId,
-    elementId: CARDKIT_STREAMING_ELEMENT_ID,
-    content,
-    sequence: entry.cardKitSequence,
+  entry.cardKitCardId = cardId;
+  entry.cardKitSequence = 0;
+  entry.cardKitCreatedAt = createdAt;
+  entry.messageId = messageId;
+  runtime.clearPendingReactionForThread(entry.threadId).catch((error) => {
+    console.error(`[codex-im] failed to clear pending reaction after CardKit card: ${error.message}`);
   });
-  entry.cardKitLastStreamedText = content;
-  runtime.setReplyCardEntry(runKey, entry);
+  return guardCardKitGeneration(runtime, runKey, entry);
 }
 
-async function finalizeCardKitReply(runtime, entry) {
+async function flushCardKitReplyCard(runtime, runKey, entry) {
   const adapter = runtime.requireFeishuAdapter();
+  if (!entry.cardKitStatic && entry.cardKitCardId && (
+    isTerminalReply(entry) || Date.now() - entry.cardKitCreatedAt >= CARDKIT_STREAMING_MAX_AGE_MS
+  )) {
+    if (!(await endCardKitStreaming(runtime, runKey, entry))?.()) return;
+  }
+  if (!entry.cardKitCardId && isTerminalReply(entry)) entry.cardKitStatic = true;
+
+  const isCurrent = guardCardKitGeneration(runtime, runKey, entry);
+  const terminal = isTerminalReply(entry);
   const display = buildAssistantDisplayContent(entry);
-  const card = buildCardKitFinalCard(runtime, entry, display);
+  const content = display.answer;
+  const statusSignature = buildCardKitStatusSignature(runtime, runKey, entry);
+  const fullUpdate = statusSignature !== entry.cardKitLastStatusSignature;
+  const buildCard = () => terminal
+    ? buildCardKitFinalCard(runtime, entry, display, runKey)
+    : buildCardKitStreamingCard(runtime, runKey, entry, { content });
 
-  entry.cardKitSequence += 1;
-  await adapter.setCardStreamingMode({
-    cardId: entry.cardKitCardId,
-    streamingMode: false,
-    sequence: entry.cardKitSequence,
-  });
+  if (!entry.cardKitCardId) {
+    if (!(await sendCardKitReply(runtime, runKey, entry, buildCard()))?.()) return;
+  } else if (fullUpdate || content !== entry.cardKitLastStreamedText) {
+    try {
+      const sequence = ++entry.cardKitSequence;
+      const cardId = entry.cardKitCardId;
+      if (entry.cardKitStatic || fullUpdate) {
+        await adapter.updateCardKitCard({ cardId, card: buildCard(), sequence });
+      } else {
+        await adapter.streamCardContent({
+          cardId, elementId: CARDKIT_STREAMING_ELEMENT_ID, content, sequence,
+        });
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (!isCardKitStreamingTimeout(error)) throw error;
+      if (!entry.cardKitStatic) {
+        if (!(await endCardKitStreaming(runtime, runKey, entry))?.()) return;
+        return flushCardKitReplyCard(runtime, runKey, entry);
+      }
+      // The expired entity rejects even a static update. Start a new entity
+      // with the entire latest answer, not just the unacknowledged delta.
+      entry.cardKitGeneration += 1;
+      entry.cardKitCardId = "";
+      entry.messageId = "";
+      return flushCardKitReplyCard(runtime, runKey, entry);
+    }
+    if (!isCurrent()) return;
+  }
 
-  entry.cardKitSequence += 1;
-  await adapter.updateCardKitCard({
-    cardId: entry.cardKitCardId,
-    card,
-    sequence: entry.cardKitSequence,
-  });
+  entry.cardKitLastStreamedText = content;
+  entry.cardKitLastStatusSignature = statusSignature;
+  if (!terminal) return;
 
-  // 长回复分片：主卡只放第一片，剩余内容逐片作为独立消息发送
-  const chunks = Array.isArray(display.chunks) ? display.chunks : [];
-  const totalPieces = chunks.length + 1;
+  const ownsFinalCard = guardCardKitGeneration(runtime, runKey, entry);
+  return () => finishCardKitReply(runtime, runKey, entry, display, statusSignature, ownsFinalCard);
+}
+
+async function finishCardKitReply(runtime, runKey, entry, display, statusSignature, ownsFinalCard) {
+  const chunks = display.chunks || [];
+  const finalSnapshot = JSON.stringify(display);
+  const canFinalize = () => {
+    if (!ownsFinalCard()) return false;
+    if (JSON.stringify(buildAssistantDisplayContent(entry)) === finalSnapshot
+      && buildCardKitStatusSignature(runtime, runKey, entry) === statusSignature) return true;
+    runtime.replyFlushQueuedByRunKey.add(runKey);
+    return false;
+  };
+  if (!canFinalize()) return;
+  // If a late tail forces another render, don't resend already delivered pieces.
+  const sentChunks = entry.cardKitSentChunks ||= [];
   for (let i = 0; i < chunks.length; i++) {
+    if (chunks[i] === sentChunks[i]) continue;
     await sendInfoCardMessage(runtime, {
       chatId: entry.chatId,
-      text: `**📄 续篇 ${i + 2}/${totalPieces}**\n\n${chunks[i]}`,
+      text: `**📄 续篇 ${i + 2}/${chunks.length + 1}**\n\n${chunks[i]}`,
       kind: "info",
     });
+    if (!ownsFinalCard()) return;
+    sentChunks[i] = chunks[i];
+    if (!canFinalize()) return;
   }
+  runtime.disposeReplyRunState(runKey, entry.threadId);
+  return { providerReceipt: entry.messageId };
+}
+
+async function endCardKitStreaming(runtime, runKey, entry) {
+  entry.cardKitGeneration += 1;
+  entry.cardKitStatic = true;
+  entry.cardKitLastStatusSignature = "";
+  const isCurrent = guardCardKitGeneration(runtime, runKey, entry);
+  try {
+    await runtime.requireFeishuAdapter().setCardStreamingMode({
+      cardId: entry.cardKitCardId,
+      streamingMode: false,
+      sequence: ++entry.cardKitSequence,
+    });
+  } catch (error) {
+    if (!isCurrent()) return;
+    // Some expired cards can still accept a full static update.
+    if (!isCardKitStreamingTimeout(error)) throw error;
+  }
+  return isCurrent;
 }
 
 function buildCardKitStreamingCard(runtime, runKey, entry, options = {}) {
   const content = typeof options.content === "string" ? options.content : buildCardKitStreamingContent(entry);
   const elements = [
     ...buildCardKitStatusPanels(runtime, runKey, entry),
-    buildCardKitBodyContainer(content, { elementId: CARDKIT_STREAMING_ELEMENT_ID }),
+    buildCardKitBodyContainer(content, { elementId: entry.cardKitStatic ? "" : CARDKIT_STREAMING_ELEMENT_ID }),
   ];
   if (entry.state === "streaming") {
     elements.push(buildCardKitStopButton(entry));
@@ -837,7 +912,7 @@ function buildCardKitStreamingCard(runtime, runKey, entry, options = {}) {
   return {
     schema: "2.0",
     config: {
-      streaming_mode: true,
+      streaming_mode: !entry.cardKitStatic,
       wide_screen_mode: true,
       update_multi: true,
       style: {
@@ -938,8 +1013,7 @@ function buildCardKitStopButton(entry) {
   };
 }
 
-function buildCardKitFinalCard(runtime, entry, displayOverride) {
-  const runKey = codexMessageUtils.buildRunKey(entry.threadId, entry.turnId);
+function buildCardKitFinalCard(runtime, entry, displayOverride, runKey = codexMessageUtils.buildRunKey(entry.threadId, entry.turnId)) {
   const display = displayOverride || buildAssistantDisplayContent(entry);
   const content = display.answer;
   const footerElements = buildCardKitFooter(runtime, entry);
@@ -1457,17 +1531,20 @@ async function enqueueReplyCardFlush(runtime, runKey) {
     return runtime.replyFlushInFlightByRunKey.get(runKey);
   }
 
+  const entry = runtime.replyCardByRunKey.get(runKey);
   const flushPromise = (async () => {
     let result;
     try {
       do {
         runtime.replyFlushQueuedByRunKey.delete(runKey);
         result = await flushReplyCard(runtime, runKey);
-      } while (runtime.replyFlushQueuedByRunKey.has(runKey));
+      } while (runtime.replyCardByRunKey.get(runKey) === entry && runtime.replyFlushQueuedByRunKey.has(runKey));
       return result;
     } finally {
-      runtime.replyFlushInFlightByRunKey.delete(runKey);
-      runtime.replyFlushQueuedByRunKey.delete(runKey);
+      if (runtime.replyFlushInFlightByRunKey.get(runKey) === flushPromise) {
+        runtime.replyFlushInFlightByRunKey.delete(runKey);
+        runtime.replyFlushQueuedByRunKey.delete(runKey);
+      }
     }
   })();
 

@@ -3,6 +3,8 @@ const attachmentDirectives = require("../domain/attachments/outbound-directive-s
 const { formatFailureText } = require("../shared/error-text");
 
 const MAX_TURN_FAILURE_CACHE_ENTRIES = 500;
+const MAX_REASONING_SUMMARY_LENGTH = 2400;
+const reasoningDeltaTextByTraceEntry = new WeakMap();
 const TURN_PROGRESS_METHODS = new Set([
   "item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta",
   "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
@@ -292,12 +294,13 @@ function trackLatestReasoningSummary(runtime, message) {
   const params = message?.params || {};
   const item = params?.item || {};
   const itemType = String(item?.type || "").trim().toLowerCase();
-  const isReasoningDelta = method === "item/reasoning/delta"
-    || method === "item/reasoning/summaryTextDelta"
+  const isRawTextDelta = method === "item/reasoning/textDelta";
+  const isReasoningTextDelta = isRawTextDelta || method === "item/reasoning/summaryTextDelta";
+  const isReasoningDelta = isReasoningTextDelta
+    || method === "item/reasoning/delta"
     || method === "item/reasoning/summaryPartAdded"
     || method === "item/reasoningSummary/delta"
     || method === "item/reasoningSummary/summaryPartAdded";
-  const isReasoningTextDelta = method === "item/reasoning/summaryTextDelta";
 
   if (!isReasoningDelta && itemType !== "reasoning") {
     return false;
@@ -321,7 +324,7 @@ function trackLatestReasoningSummary(runtime, message) {
   return recordReasoningTrace(runtime, {
     threadId,
     turnId,
-    itemId,
+    itemId: isRawTextDelta ? `${itemId}:text:${params?.contentIndex ?? 0}` : itemId,
     summary,
     appendDelta: isReasoningTextDelta,
   });
@@ -356,26 +359,30 @@ function recordReasoningTrace(runtime, { threadId, turnId, itemId, summary, appe
   }
   const runKey = `${String(threadId || "")}:${String(turnId || "")}`;
   const normalizedItemId = String(itemId || "").trim();
-  const normalizedSummary = normalizeReasoningSummaryText(summary);
-  if (!runKey || !normalizedItemId || !normalizedSummary) {
+  if (!runKey || !normalizedItemId || !summary) {
     return false;
   }
 
   const trace = runtime.reasoningTraceByRunKey.get(runKey) || [];
   const index = trace.findIndex((entry) => entry?.itemId === normalizedItemId);
-  const previous = index >= 0 ? String(trace[index]?.summary || "") : "";
-  const merged = appendDelta
-    ? normalizeReasoningSummaryText(`${previous}${previous && summary ? " " : ""}${summary}`)
-    : mergeReasoningSummary(previous, normalizedSummary);
+  const previousEntry = trace[index];
+  const previous = previousEntry?.summary || "";
+  const raw = appendDelta
+    ? `${reasoningDeltaTextByTraceEntry.get(previousEntry) ?? previous}${summary}`
+      .replace(/\u0000/g, "").trimStart().slice(0, MAX_REASONING_SUMMARY_LENGTH + 1)
+    : "";
+  const normalizedSummary = normalizeReasoningSummaryText(appendDelta ? raw : summary);
+  const merged = appendDelta ? normalizedSummary : mergeReasoningSummary(previous, normalizedSummary);
   if (merged === previous) {
+    if (appendDelta && previousEntry) reasoningDeltaTextByTraceEntry.set(previousEntry, raw);
     return false;
   }
 
+  const nextEntry = { itemId: normalizedItemId, summary: merged };
+  if (appendDelta) reasoningDeltaTextByTraceEntry.set(nextEntry, raw);
   const next = index >= 0
-    ? trace.map((entry, entryIndex) => (entryIndex === index
-      ? { itemId: normalizedItemId, summary: merged }
-      : entry))
-    : [...trace, { itemId: normalizedItemId, summary: merged }];
+    ? trace.map((entry, entryIndex) => (entryIndex === index ? nextEntry : entry))
+    : [...trace, nextEntry];
   runtime.reasoningTraceByRunKey.set(runKey, next.slice(-4));
   return true;
 }
@@ -403,7 +410,7 @@ function normalizeReasoningSummaryText(value) {
   if (!clean) {
     return "";
   }
-  const maxLength = 2400;
+  const maxLength = MAX_REASONING_SUMMARY_LENGTH;
   if (clean.length <= maxLength) {
     return clean;
   }
@@ -519,9 +526,7 @@ function extractTurnProgressEvent(message) {
 }
 
 /**
- * 创的 TerminalEvent 只公开可审计的执行进度，不暴露私有思维链。
- * 将它映射为桥现有的公开推理摘要，让推理面板显示真实工作过程，
- * 而不是一直停留在空的“启动判断”。
+ * 将创的 TerminalEvent 文本及可审计执行进度映射到现有推理面板。
  */
 function trackTurnProgressReasoning(runtime, message) {
   if (message?.method !== "turn/progress") {
@@ -567,6 +572,11 @@ function formatTurnProgressReasoning(event) {
   const detail = String(event?.detail || "").trim();
   const activityTitle = String(event?.activity_title || "").trim();
   const activityDetail = String(event?.activity_detail || "").trim();
+  const text = firstNonEmptyString(event?.thinking, event?.reasoning, event?.thought);
+  if (text) return text;
+  if (/^(thinking|reasoning|thought)(?:_(?:text|summary|delta))?$/.test(kind)) {
+    return firstNonEmptyString(event?.summary, event?.text, event?.content, event?.delta, detail);
+  }
   if (kind === "step_started") {
     return title ? `准备阶段：${title}${detail ? `，${detail}` : ""}` : "";
   }

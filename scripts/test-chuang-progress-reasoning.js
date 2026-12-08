@@ -4,10 +4,11 @@ const assert = require("node:assert/strict");
 const { handleCodexMessage } = require("../src/app/codex-event-service");
 const {
   buildCardKitFinalCard,
+  flushAssistantReplyCardNow,
   upsertAssistantReplyCard,
 } = require("../src/presentation/card/card-service");
 
-function createRuntime({ chatType = "p2p", reasoningMode = "none" } = {}) {
+function createRuntime({ chatType = "p2p", reasoningMode } = {}) {
   const runtime = {
     config: {
       logLevel: "quiet",
@@ -133,12 +134,69 @@ function testGroupChuangReasoningFollowsConfiguredMode() {
     };
     const cardText = collectCardText(buildCardKitFinalCard(runtime, entry));
     assert.match(cardText, new RegExp(expected), reasoningMode);
-      if (reasoningMode === "none") {
+    if (reasoningMode === "none") {
       assert.doesNotMatch(cardText, /读取 chuang-bridge 服务状态/);
     }
   }
 }
 
-testPrivateChuangProgressAppearsInReasoningPanel();
-testGroupChuangReasoningFollowsConfiguredMode();
-console.log("Chuang progress reasoning fixtures ok");
+async function testReasoningTextDeltasAndChuangTextRefreshActualCards() {
+  const context = { threadId: "thread-chuang", turnId: "turn-chuang", chatId: "chat-chuang" };
+  const { threadId, turnId, chatId } = context;
+  for (const chatType of ["p2p", "group"]) {
+    const runtime = createRuntime({ chatType });
+    const updates = [];
+    runtime.activeTurnIdByThreadId.set(threadId, turnId);
+    runtime.pendingChatContextByThreadId.set(threadId, { chatId });
+    runtime.clearPendingReactionForThread = async () => {};
+    runtime.requireFeishuAdapter = () => ({
+      async createCardEntity() { return "card-reasoning-text"; },
+      async sendCardByCardId() { return { data: { message_id: "message-reasoning-text" } }; },
+      async updateCardKitCard({ card }) { updates.push(card); },
+    });
+    await runtime.upsertAssistantReplyCard({ ...context, deferFlush: true });
+    await flushAssistantReplyCardNow(runtime, context);
+    for (const delta of ["Check", "ing", " ", "files", "。", "再验证"]) {
+      handleCodexMessage(runtime, {
+        method: "item/reasoning/textDelta",
+        params: { threadId, turnId, itemId: "reasoning-1", delta },
+      });
+    }
+    const nested = progressMessage("thinking", { text: "准备读取测试样本" });
+    nested.params.event = { event: nested.params.event };
+    handleCodexMessage(runtime, nested);
+    handleCodexMessage(runtime, progressMessage("reasoning_summary", { summary: "对比预期结果" }));
+    handleCodexMessage(runtime, progressMessage("model_progress", { thought: "确认输出格式" }));
+    const runKey = `${threadId}:${turnId}`;
+    assert.ok(runtime.replyFlushTimersByRunKey.has(runKey), "reasoning events must enqueue a live refresh");
+    await flushAssistantReplyCardNow(runtime, context);
+    assert.equal(updates.length, 1);
+    const streamingPanel = updates[0].body.elements[1];
+    const finalPanel = buildCardKitFinalCard(runtime, {
+      ...runtime.replyCardByRunKey.get(runKey), state: "completed", answerText: "已验证。",
+    }).body.elements[1];
+    const expected = /Checking files。再验证|准备读取测试样本|对比预期结果|确认输出格式/g;
+    if (chatType === "group") {
+      assert.equal(streamingPanel.expanded, false);
+      assert.equal(finalPanel.expanded, false);
+      assert.match(streamingPanel.header.title.content, /正在推理…/);
+      assert.match(finalPanel.header.title.content, /推理完成/);
+      assert.equal(collectCardText(updates[0]).match(expected), null);
+      assert.equal(collectCardText(finalPanel).match(expected), null);
+    } else {
+      assert.equal(streamingPanel.expanded, true);
+      assert.equal(collectCardText(streamingPanel).match(expected)?.length, 4);
+      assert.equal(collectCardText(finalPanel).match(expected)?.length, 4);
+    }
+  }
+}
+
+(async () => {
+  testPrivateChuangProgressAppearsInReasoningPanel();
+  testGroupChuangReasoningFollowsConfiguredMode();
+  await testReasoningTextDeltasAndChuangTextRefreshActualCards();
+  console.log("Chuang progress reasoning fixtures ok");
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
