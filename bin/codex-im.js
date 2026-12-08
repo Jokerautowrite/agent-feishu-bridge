@@ -18,20 +18,35 @@ function writeFatalDiagnostic(label, error = "") {
   console.error(`[codex-im] ${label}${detail ? `: ${detail}` : ""}`);
 }
 
+let runtime;
+const flushSessionStore = () => runtime?.flushSessionStore();
+
+for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.on(signal, () => {
+    flushSessionStore();
+    process.exit(exitCode);
+  });
+}
+
 process.on("uncaughtExceptionMonitor", (error) => {
+  flushSessionStore();
   writeFatalDiagnostic("uncaught exception", error);
 });
 process.on("unhandledRejection", (error) => {
+  flushSessionStore();
   writeFatalDiagnostic("unhandled rejection", error);
 });
 process.on("beforeExit", (code) => {
+  flushSessionStore();
   writeFatalDiagnostic(`process beforeExit code=${code}`);
 });
 process.on("exit", (code) => {
+  flushSessionStore();
   writeFatalDiagnostic(`process exit code=${code}`);
 });
 
-main().catch((error) => {
+main({ onRuntime: (instance) => { runtime = instance; } }).catch((error) => {
+  flushSessionStore();
   writeFatalDiagnostic("startup failure", error);
   process.exit(1);
 });

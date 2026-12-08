@@ -554,7 +554,6 @@ class ClaudeRpcClient {
       st.contextWindow = await this.contextWindowForModel(ccSwitchModelId);
     } catch {}
     this.threads.set(tid, st);
-    st.resultFailed = false;
     const turnId = randomUUID();
 
     // Claude CLI 的 --resume 不能并发复用同一个 session。飞书端连续催问时，
@@ -574,6 +573,7 @@ class ClaudeRpcClient {
       return { threadId: tid, turnId };
     }
 
+    st.resultError = "";
     let prompt = String(text || "");
     // 附件用 Claude Code 的 @路径 引用语法（而非纯文本路径）：
     // 这样 Claude 会真正 Read 文件；图片（多模态）才会被"看见"，纯文本拼路径读不出图。
@@ -605,31 +605,24 @@ class ClaudeRpcClient {
 
     let buf = "";
     let sawText = false;
-    let settled = false;
+    let termination = null;
+    let killTimer;
     const openItems = new Map();
-
-    // ── 超时兜底 ──────────────────────────────────────
-    // 沉默失败是最坏的结果：老爸看不到任何东西，也不知道该不该等。
-    // 宁可告诉他"我失败了"，也不能让他干等。
-    const fail = (reason) => {
-      if (settled) return;
-      settled = true;
-      try { child.kill("SIGTERM"); } catch {}
-      this.running.delete(tid);
-      this.emit("turn/failed", { threadId: tid, turnId, error: { message: reason } });
-    };
-    // 运行态带 cancel：/stop（turn/interrupt）经它把 settled 置位并杀子进程，
-    // 这样 close 回调不会再补发一次终态（否则停止后会多冒一条"失败"）。
-    const entry = {
-      child,
-      turnId,
-      cancel: () => {
-        if (settled) return;
-        settled = true;
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    // A result or signal is not process exit. Keep the resume slot until close.
+    const terminate = (method, reason) => {
+      if (!termination) {
+        termination = { method, reason };
         try { child.kill("SIGTERM"); } catch {}
-        this.running.delete(tid);
-      },
+        killTimer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch {}
+        }, 5000);
+        killTimer.unref();
+      }
+      return closed;
     };
+    const fail = (reason) => terminate("turn/failed", reason);
+    const entry = { child, turnId, cancel: () => terminate("turn/cancelled") };
     this.running.set(tid, entry);
     let firstTimer = setTimeout(
       () => fail(`后端 ${Math.round(FIRST_EVENT_TIMEOUT_MS / 1000)} 秒内没有任何响应，已中止。常见原因：上游不可用、模型名无效、认证过期。`),
@@ -642,6 +635,7 @@ class ClaudeRpcClient {
     const clearFirst = () => { if (firstTimer) { clearTimeout(firstTimer); firstTimer = null; } };
 
     child.stdout.on("data", (chunk) => {
+      if (termination) return;
       clearFirst();                       // 有任何输出就说明后端活着
       buf += chunk.toString("utf8");
       let nl;
@@ -658,28 +652,25 @@ class ClaudeRpcClient {
     child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
 
     child.on("close", (code) => {
-      clearFirst(); clearTimeout(turnTimer);
-      if (settled) return;               // 已经被超时兜底判过，不重复发终态
-      settled = true;
+      clearFirst(); clearTimeout(turnTimer); clearTimeout(killTimer);
+      if (this.running.get(tid) !== entry) return;
       this.running.delete(tid);
       for (const [id, type] of openItems) {
         this.emit("item/completed", { threadId: tid, turnId, item: { id, type } });
       }
-      if (code === 0 && !st.resultFailed) {
+      if (termination?.method === "turn/cancelled") {
+        this.emit("turn/cancelled", { threadId: tid, turnId });
+      } else if (code === 0 && !st.resultError && !termination) {
         this.emit("turn/completed", { threadId: tid, turnId });
-      } else if (!st.resultFailed) {
+      } else {
         this.emit("turn/failed", {
           threadId: tid, turnId,
-          error: { message: (stderr || `claude exited ${code}`).slice(0, 600) },
+          error: { message: termination?.reason || st.resultError || (stderr || `claude exited ${code}`).slice(0, 600) },
         });
       }
     });
     child.on("error", (err) => {
-      clearFirst(); clearTimeout(turnTimer);
-      if (settled) return;
-      settled = true;
-      this.running.delete(tid);
-      this.emit("turn/failed", { threadId: tid, turnId, error: { message: err.message } });
+      termination ||= { method: "turn/failed", reason: err.message };
     });
 
     return { threadId: tid, turnId };
@@ -851,8 +842,7 @@ class ClaudeRpcClient {
           this.threads.set(threadId, st);
           try { this.sessionStore?.setBackendSession(threadId, { sessionId: "", cwd: st.cwd }); } catch {}
         }
-        st.resultFailed = true;
-        this.emit("turn/failed", { threadId, turnId, error: { message: msg } });
+        st.resultError = msg;
       }
       return false;
     }
@@ -880,11 +870,13 @@ class ClaudeRpcClient {
   async sendNotification() { return {}; }
   async sendResponse() { return {}; }
   sendRaw() { return {}; }
-  interrupt(threadId, turnId) {
+  async interrupt(threadId, turnId) {
     const e = this.running.get(threadId);
-    const cancelledTurnId = turnId || (e && e.turnId) || "";
+    if (turnId && e?.turnId && turnId !== e.turnId) return {};
+    const cancelledTurnId = turnId || e?.turnId || "";
     if (e && typeof e.cancel === "function") {
-      e.cancel();                       // 置 settled + 杀子进程，close 不再补发终态
+      await e.cancel();
+      return {};
     } else if (e && typeof e.kill === "function") {
       try { e.kill("SIGTERM"); } catch {}
       this.running.delete(threadId);

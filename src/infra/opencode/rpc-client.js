@@ -56,7 +56,7 @@ const POST_RETRY_BASE_MS = Number(process.env.OPENCODE_BRIDGE_POST_RETRY_BASE_MS
 // POST 单次尝试的超时上限：serve 处理慢时避免无限挂起（默认 90s，可配）
 const POST_TIMEOUT_MS = Number(process.env.OPENCODE_BRIDGE_POST_TIMEOUT_MS || 7200000);
 async function postWithRetry(url, body, opts = {}) {
-  const maxAttempts = Math.max(1, POST_RETRIES);
+  const maxAttempts = opts.attempts ?? Math.max(1, POST_RETRIES);
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -982,12 +982,17 @@ class OpencodeRpcClient {
       if (files.length) prompt += "\n\n[附件]\n" + files.join("\n");
     }
 
-    await postWithRetry(`${this.serverUrl}/session/${normalized}/message`, { parts: [{ type: "text", text: prompt }] })
-      .catch((err) => {
-        // An accepted Feishu steer whose backend POST failed is a lost instruction.
-        // SSE staying alive only proves another request is running; it is not an ACK.
-        throw new Error(`向 opencode 注入引导消息失败（已重试 ${POST_RETRIES} 次）：${err.message}`);
+    // A timed-out POST may already have been accepted. Steering has no idempotency key.
+    const response = await postWithRetry(`${this.serverUrl}/session/${normalized}/message`, {
+      parts: [{ type: "text", text: prompt }],
+    }, { attempts: 1 }).catch((error) => {
+      throw Object.assign(new Error(`向 opencode 注入引导消息失败：${error.message}`, { cause: error }), {
+        code: "STEER_RESULT_UNKNOWN",
       });
+    });
+    if (!response.ok) {
+      throw new Error(`向 opencode 注入引导消息失败：HTTP ${response.status}`);
+    }
 
     return { threadId: normalized, turnId: run.turnId };
   }

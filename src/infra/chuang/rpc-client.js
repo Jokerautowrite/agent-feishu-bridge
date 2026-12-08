@@ -326,14 +326,19 @@ class CodexRpcClient {
     if (!normalizedExpectedTurnId) {
       throw new Error("turn/guidance requires a non-empty turnId");
     }
-    if (!normalizedText) {
-      throw new Error("turn/guidance requires non-empty text");
+    const paths = (Array.isArray(attachments) ? attachments : [])
+      .map((attachment) => attachment?.filePath || attachment?.path)
+      .filter((filePath) => typeof filePath === "string" && filePath.trim());
+    if (!normalizedText && !paths.length) {
+      throw new Error("turn/guidance requires non-empty text or attachments");
     }
 
     const params = {
       threadId: normalizedThreadId,
       turnId: normalizedExpectedTurnId,
-      text: normalizedText,
+      text: paths.length
+        ? [normalizedText, `[附件]\n${paths.map((filePath) => JSON.stringify(filePath)).join("\n")}`].filter(Boolean).join("\n\n")
+        : normalizedText,
     };
     const normalizedClientUserMessageId = normalizeNonEmptyString(clientUserMessageId);
     if (normalizedClientUserMessageId) {

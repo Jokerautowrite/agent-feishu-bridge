@@ -42,14 +42,20 @@ function ensureDefaultConfigDirectory() {
   fs.mkdirSync(defaultConfigDir, { recursive: true });
 }
 
-async function main() {
+async function main({ onRuntime } = {}) {
   installLogRedaction();
   loadEnv();
   const config = readConfig();
 
   if (!config.mode || config.mode === "feishu-bot") {
     const runtime = new FeishuBotRuntime(config);
-    await runtime.start();
+    onRuntime?.(runtime);
+    try {
+      await runtime.start();
+    } catch (error) {
+      runtime.flushSessionStore();
+      throw error;
+    }
     return;
   }
 

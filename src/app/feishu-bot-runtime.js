@@ -81,6 +81,19 @@ const MAX_RECENT_INBOUND_MESSAGE_IDS = 1000;
 const FEISHU_WS_PING_TIMEOUT_SEC = 45;
 const GROUP_SECURITY_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 
+async function retryBackendStartup(operation) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      const transient = /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|EAI_AGAIN|ETIMEDOUT|timed? ?out|socket closed|not connected|HTTP (?:429|5\d\d)/i
+        .test(`${error?.code || ""} ${error?.message || ""}`);
+      if (!transient || attempt === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+    }
+  }
+}
+
 class FeishuBotRuntime {
   constructor(config = readConfig()) {
     this.config = config;
@@ -126,7 +139,6 @@ class FeishuBotRuntime {
     this.progressRunKeyByThreadId = new Map();
     this.activeTurnStartedAtByThreadId = new Map();
     this.activeTurnLastActivityAtByThreadId = new Map();
-    this.turnSteerQueueByThreadId = new Map();
     this.turnFailureTextByRunKey = new Map();
     this.pendingApprovalByThreadId = new Map();
     this.replyCardByRunKey = new Map();
@@ -167,8 +179,8 @@ class FeishuBotRuntime {
   async start() {
     this.validateConfig();
     this.initializeFeishuSdk();
-    await this.codex.connect();
-    await this.codex.initialize();
+    await retryBackendStartup(() => this.codex.connect());
+    await retryBackendStartup(() => this.codex.initialize());
     this.groupAdmins.loadFromSnapshot(this.sessionStore.getGroupAdmins());
     // opencode 后端：SSE 订阅由 connect() 内自动建立（serve 根目录），
     // bind 到其他目录时适配器会按需补订阅。无需在此额外启动。
@@ -178,6 +190,14 @@ class FeishuBotRuntime {
     this.startStaleTurnWatchdog();
     this.startRuntimeKeepalive();
     console.log(`[codex-im] feishu-bot runtime ready for app ${maskSecret(this.config.feishu.appId)}`);
+  }
+
+  flushSessionStore() {
+    try {
+      this.sessionStore.flushSync();
+    } catch (error) {
+      console.error(`[codex-im] failed to flush session store: ${error.message}`);
+    }
   }
 
   validateConfig() {
@@ -229,6 +249,10 @@ class FeishuBotRuntime {
 
   startLongConnection() {
     const eventDispatcher = new this.lark.EventDispatcher({}).register({
+      "im.message.reaction.created_v1": () => {},
+      "im.message.reaction.deleted_v1": () => {},
+      "im.message.message_read_v1": () => {},
+      "im.chat.access_event.bot_p2p_chat_entered_v1": () => {},
       "im.message.receive_v1": (data) => handleInboundFeishuMessage(this, data),
       "card.action.trigger": async (data) => appDispatcher.onFeishuCardAction(this, data),
       "im.chat.member.bot.added_v1": async (data) => {
@@ -457,6 +481,7 @@ class FeishuBotRuntime {
         console.error("[codex-im] Feishu long connection reached terminal failure; exiting for supervisor restart");
         clearInterval(this.runtimeKeepalive);
         this.runtimeKeepalive = null;
+        this.flushSessionStore();
         process.exit(1);
         return;
       }
@@ -470,6 +495,7 @@ class FeishuBotRuntime {
       console.error("[codex-im] Codex app-server stopped; exiting for supervisor restart");
       clearInterval(this.runtimeKeepalive);
       this.runtimeKeepalive = null;
+      this.flushSessionStore();
       process.exit(1);
     }, 5000);
     console.log("[codex-im] runtime keepalive enabled intervalMs=5000");
@@ -478,6 +504,9 @@ class FeishuBotRuntime {
   async clearStaleTurns(timeoutMs) {
     const now = Date.now();
     for (const [threadId, startedAt] of this.activeTurnStartedAtByThreadId.entries()) {
+      // An inactivity timeout is not a backend terminal event. Releasing a
+      // queued thread here could start a follow-up before the old process exits.
+      if (this.settlingTurnByThreadId?.has(threadId) || this.threadFollowUps?.has(threadId)) continue;
       const lastActivityAt = this.activeTurnLastActivityAtByThreadId?.get(threadId) || startedAt;
       if (!lastActivityAt || now - lastActivityAt < timeoutMs) {
         continue;
@@ -491,7 +520,9 @@ class FeishuBotRuntime {
       }
       // A progress/terminal/new-turn event may have arrived while removing the reaction.
       const latestActivityAt = this.activeTurnLastActivityAtByThreadId?.get(threadId) || startedAt;
-      if (this.activeTurnStartedAtByThreadId.get(threadId) !== startedAt
+      if (this.settlingTurnByThreadId?.has(threadId)
+        || this.threadFollowUps?.has(threadId)
+        || this.activeTurnStartedAtByThreadId.get(threadId) !== startedAt
         || (this.activeTurnIdByThreadId.get(threadId) || "") !== turnId
         || Date.now() - latestActivityAt < timeoutMs) {
         continue;

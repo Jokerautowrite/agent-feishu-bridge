@@ -153,9 +153,6 @@ function cleanupThreadRuntimeState(runtime, threadId) {
   runtime.activeTurnIdByThreadId.delete(threadId);
   runtime.activeTurnStartedAtByThreadId.delete(threadId);
   runtime.activeTurnLastActivityAtByThreadId?.delete(threadId);
-  if (runtime.turnSteerQueueByThreadId instanceof Map) {
-    runtime.turnSteerQueueByThreadId.delete(threadId);
-  }
   runtime.pendingChatContextByThreadId.delete(threadId);
   runtime.bindingKeyByThreadId.delete(threadId);
   runtime.workspaceRootByThreadId.delete(threadId);
