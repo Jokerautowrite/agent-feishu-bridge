@@ -1,10 +1,87 @@
 const fs = require("fs");
 const path = require("path");
 
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_BASE_DELAY_MS = 300;
+const DEFAULT_MAX_DELAY_MS = 5000;
+const FEISHU_RATE_LIMIT_CODE = 99991400;
+const TRANSIENT_NETWORK_CODES = new Set(["ECONNRESET", "ETIMEDOUT"]);
+
 // Feishu SDK adapter and compatibility helpers
 class FeishuClientAdapter {
-  constructor(client) {
+  constructor(client, options = {}) {
     this.client = client;
+    const retry = options.retry || {};
+    this.retry = {
+      maxRetries: Number.isFinite(retry.maxRetries) ? retry.maxRetries : DEFAULT_MAX_RETRIES,
+      baseDelayMs: Number.isFinite(retry.baseDelayMs) ? retry.baseDelayMs : DEFAULT_BASE_DELAY_MS,
+      maxDelayMs: Number.isFinite(retry.maxDelayMs) ? retry.maxDelayMs : DEFAULT_MAX_DELAY_MS,
+    };
+    this.sleep = typeof options.sleep === "function" ? options.sleep : defaultSleep;
+    this.onRetry = typeof options.onRetry === "function" ? options.onRetry : null;
+  }
+
+  /**
+   * Central safe-retry loop. Retries explicit 429 rate limits for any HTTP
+   * method (the request was rejected, not processed), but only retries
+   * transient network errors and 5xx for idempotent GET requests. Write
+   * methods are never blindly retried after a timeout/disconnect because the
+   * server may already have sent the card/message.
+   */
+  async invokeWithRetry(httpMethod, label, invoke) {
+    const method = String(httpMethod || "GET").toUpperCase();
+    const maxRetries = Math.max(0, this.retry.maxRetries);
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await invoke();
+      } catch (error) {
+        const reason = isRetryableRequestError(error, method);
+        if (!reason || attempt >= maxRetries) {
+          throw error;
+        }
+        const retryAfterMs = extractRetryAfterMs(error);
+        const delayMs = computeRetryDelayMs(retryAfterMs, attempt, this.retry);
+        if (this.onRetry) {
+          this.onRetry({ label, httpMethod: method, attempt, delayMs, reason, error });
+        }
+        attempt += 1;
+        await this.sleep(delayMs);
+      }
+    }
+  }
+
+  /**
+   * Execute an SDK call and convert a resolved business-level rate-limit
+   * response (code 99991400) into a retryable error before classifying.
+   */
+  async executeGuarded(httpMethod, label, invoke) {
+    return this.invokeWithRetry(httpMethod, label, async () => {
+      const response = await invoke();
+      if (Number(response?.code) === FEISHU_RATE_LIMIT_CODE) {
+        throw createRateLimitResponseError(response, label);
+      }
+      return response;
+    });
+  }
+
+  /**
+   * Retrying wrapper for raw low-level `client.request` calls.
+   */
+  async request(options = {}) {
+    const method = String(options.method || "GET").toUpperCase();
+    const label = options.url || "request";
+    return this.executeGuarded(method, label, () => this.client.request(options));
+  }
+
+  /**
+   * Retrying wrapper for SDK resource methods; asserts Feishu business success
+   * after the retry loop settles.
+   */
+  async callSdk(httpMethod, apiName, invoke) {
+    const response = await this.executeGuarded(httpMethod, apiName, invoke);
+    assertFeishuBusinessOk(response, apiName);
+    return response;
   }
 
   /**
@@ -12,7 +89,7 @@ class FeishuClientAdapter {
    * GET /open-apis/bot/v3/info → { code, msg, bot: { open_id, app_name, ... } }
    */
   async getBotInfo() {
-    const response = await this.client.request({
+    const response = await this.request({
       url: "/open-apis/bot/v3/info",
       method: "GET",
     });
@@ -36,7 +113,7 @@ class FeishuClientAdapter {
     let pageToken = "";
     const members = [];
     do {
-      const response = await this.client.request({
+      const response = await this.request({
         url: `/open-apis/im/v1/chats/${encodeURIComponent(normalizedChatId)}/members`,
         method: "GET",
         params: {
@@ -76,7 +153,7 @@ class FeishuClientAdapter {
     if (!normalizedChatId || !normalizedMemberId) {
       throw new Error("Feishu leave group requires chatId and member open id");
     }
-    const response = await this.client.request({
+    const response = await this.request({
       url: `/open-apis/im/v1/chats/${encodeURIComponent(normalizedChatId)}/members/${encodeURIComponent(normalizedMemberId)}`,
       method: "DELETE",
       params: {
@@ -98,21 +175,23 @@ class FeishuClientAdapter {
       throw new Error("Feishu send text to open_id requires openId and text");
     }
     const createMessage = resolveCreateMessageMethod(this.client);
-    const response = await createMessage.call(
-      this.client.im?.v1?.message || this.client.im?.message || this.client,
-      {
-        params: {
-          receive_id_type: "open_id",
-        },
-        data: {
-          receive_id: normalizedOpenId,
-          msg_type: "text",
-          content: JSON.stringify({ text: normalizedText }),
-        },
-      }
+    return this.callSdk(
+      "POST",
+      "message.create(open_id)",
+      () => createMessage.call(
+        this.client.im?.v1?.message || this.client.im?.message || this.client,
+        {
+          params: {
+            receive_id_type: "open_id",
+          },
+          data: {
+            receive_id: normalizedOpenId,
+            msg_type: "text",
+            content: JSON.stringify({ text: normalizedText }),
+          },
+        }
+      )
     );
-    assertFeishuBusinessOk(response, "message.create(open_id)");
-    return response;
   }
 
   async sendFileMessage({
@@ -172,7 +251,7 @@ class FeishuClientAdapter {
   async sendResourceMessage({ chatId, replyToMessageId = "", replyInThread = false, msgType, content }) {
     if (replyToMessageId) {
       const replyMessage = resolveReplyMessageMethod(this.client);
-      return callFeishuMessageApi(replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+      return callFeishuMessageApi(this, "POST", replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
         path: {
           message_id: normalizeMessageId(replyToMessageId),
         },
@@ -185,7 +264,7 @@ class FeishuClientAdapter {
     }
 
     const createMessage = resolveCreateMessageMethod(this.client);
-    return callFeishuMessageApi(createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+    return callFeishuMessageApi(this, "POST", createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
       params: {
         receive_id_type: "chat_id",
       },
@@ -200,7 +279,7 @@ class FeishuClientAdapter {
   async sendInteractiveCard({ chatId, card, replyToMessageId = "", replyInThread = false }) {
     if (replyToMessageId) {
       const replyMessage = resolveReplyMessageMethod(this.client);
-      return callFeishuMessageApi(replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+      return callFeishuMessageApi(this, "POST", replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
         path: {
           message_id: normalizeMessageId(replyToMessageId),
         },
@@ -213,7 +292,7 @@ class FeishuClientAdapter {
     }
 
     const createMessage = resolveCreateMessageMethod(this.client);
-    return callFeishuMessageApi(createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+    return callFeishuMessageApi(this, "POST", createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
       params: {
         receive_id_type: "chat_id",
       },
@@ -227,7 +306,7 @@ class FeishuClientAdapter {
 
   async patchInteractiveCard({ messageId, card }) {
     const patchMessage = resolvePatchMessageMethod(this.client);
-    return callFeishuMessageApi(patchMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+    return callFeishuMessageApi(this, "PATCH", patchMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
       path: {
         message_id: messageId,
       },
@@ -239,13 +318,14 @@ class FeishuClientAdapter {
 
   async createCardEntity({ card }) {
     const createCard = resolveCreateCardMethod(this.client);
-    const response = await createCard.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
-      data: {
-        type: "card_json",
-        data: JSON.stringify(card),
-      },
-    });
-    assertFeishuBusinessOk(response, "card.create");
+    const response = await this.callSdk("POST", "card.create", () => (
+      createCard.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
+        data: {
+          type: "card_json",
+          data: JSON.stringify(card),
+        },
+      })
+    ));
     const cardId = normalizeIdentifier(response?.data?.card_id || response?.card_id);
     if (!cardId) {
       throw new Error("Feishu CardKit card.create did not return card_id");
@@ -260,7 +340,7 @@ class FeishuClientAdapter {
     });
     if (replyToMessageId) {
       const replyMessage = resolveReplyMessageMethod(this.client);
-      return callFeishuMessageApi(replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+      return callFeishuMessageApi(this, "POST", replyMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
         path: {
           message_id: normalizeMessageId(replyToMessageId),
         },
@@ -273,7 +353,7 @@ class FeishuClientAdapter {
     }
 
     const createMessage = resolveCreateMessageMethod(this.client);
-    return callFeishuMessageApi(createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
+    return callFeishuMessageApi(this, "POST", createMessage, this.client.im?.v1?.message || this.client.im?.message || this.client, {
       params: {
         receive_id_type: "chat_id",
       },
@@ -287,84 +367,88 @@ class FeishuClientAdapter {
 
   async streamCardContent({ cardId, elementId, content, sequence }) {
     const updateContent = resolveCardElementContentMethod(this.client);
-    const response = await updateContent.call(
-      this.client.cardkit?.v1?.cardElement || this.client.cardkit?.cardElement || this.client,
-      {
-        path: {
-          card_id: cardId,
-          element_id: elementId,
-        },
-        data: {
-          content,
-          sequence,
-        },
-      }
-    );
-    assertFeishuBusinessOk(response, "cardElement.content");
-    return response;
+    return this.callSdk("PUT", "cardElement.content", () => (
+      updateContent.call(
+        this.client.cardkit?.v1?.cardElement || this.client.cardkit?.cardElement || this.client,
+        {
+          path: {
+            card_id: cardId,
+            element_id: elementId,
+          },
+          data: {
+            content,
+            sequence,
+          },
+        }
+      )
+    ));
   }
 
   async updateCardKitCard({ cardId, card, sequence }) {
     const updateCard = resolveUpdateCardMethod(this.client);
-    const response = await updateCard.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
-      path: {
-        card_id: cardId,
-      },
-      data: {
-        card: {
-          type: "card_json",
-          data: JSON.stringify(card),
+    return this.callSdk("PUT", "card.update", () => (
+      updateCard.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
+        path: {
+          card_id: cardId,
         },
-        sequence,
-      },
-    });
-    assertFeishuBusinessOk(response, "card.update");
-    return response;
+        data: {
+          card: {
+            type: "card_json",
+            data: JSON.stringify(card),
+          },
+          sequence,
+        },
+      })
+    ));
   }
 
   async setCardStreamingMode({ cardId, streamingMode, sequence }) {
     const updateSettings = resolveCardSettingsMethod(this.client);
-    const response = await updateSettings.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
-      path: {
-        card_id: cardId,
-      },
-      data: {
-        settings: JSON.stringify({ streaming_mode: Boolean(streamingMode) }),
-        sequence,
-      },
-    });
-    assertFeishuBusinessOk(response, "card.settings");
-    return response;
+    return this.callSdk("PATCH", "card.settings", () => (
+      updateSettings.call(this.client.cardkit?.v1?.card || this.client.cardkit?.card || this.client, {
+        path: {
+          card_id: cardId,
+        },
+        data: {
+          settings: JSON.stringify({ streaming_mode: Boolean(streamingMode) }),
+          sequence,
+        },
+      })
+    ));
   }
 
   async createReaction({ messageId, emojiType }) {
     const createReaction = resolveCreateReactionMethod(this.client);
-    return createReaction.call(
-      this.client.im?.v1?.messageReaction || this.client.im?.messageReaction || this.client,
-      {
-        path: {
-          message_id: messageId,
-        },
-        data: {
-          reaction_type: {
-            emoji_type: emojiType,
+    return this.executeGuarded("POST", "messageReaction.create", () => (
+      createReaction.call(
+        this.client.im?.v1?.messageReaction || this.client.im?.messageReaction || this.client,
+        {
+          path: {
+            message_id: messageId,
           },
-        },
-      }
-    );
+          data: {
+            reaction_type: {
+              emoji_type: emojiType,
+            },
+          },
+        }
+      )
+    ));
   }
 
   async deleteReaction({ messageId, reactionId }) {
     const deleteReaction = resolveDeleteReactionMethod(this.client);
-    return deleteReaction.call(
-      this.client.im?.v1?.messageReaction || this.client.im?.messageReaction || this.client,
-      {
-        path: {
-          message_id: messageId,
-          reaction_id: reactionId,
-        },
-      }
-    );
+    return this.executeGuarded("DELETE", "messageReaction.delete", () => (
+      deleteReaction.call(
+        this.client.im?.v1?.messageReaction || this.client.im?.messageReaction || this.client,
+        {
+          path: {
+            message_id: messageId,
+            reaction_id: reactionId,
+          },
+        }
+      )
+    ));
   }
 
   async uploadFile({ fileName, fileBuffer, fileType = "stream", duration = null }) {
@@ -378,20 +462,24 @@ class FeishuClientAdapter {
     if (Number.isFinite(normalizedDuration) && normalizedDuration > 0) {
       data.duration = normalizedDuration;
     }
-    const response = await createFile.call(this.client.im?.v1?.file || this.client.im?.file || this.client, {
-      data,
-    });
+    const response = await this.executeGuarded("POST", "file.create", () => (
+      createFile.call(this.client.im?.v1?.file || this.client.im?.file || this.client, {
+        data,
+      })
+    ));
     return normalizeIdentifier(response?.file_key || response?.data?.file_key);
   }
 
   async uploadImage({ imageBuffer }) {
     const createImage = resolveCreateImageMethod(this.client);
-    const response = await createImage.call(this.client.im?.v1?.image || this.client.im?.image || this.client, {
-      data: {
-        image_type: "message",
-        image: imageBuffer,
-      },
-    });
+    const response = await this.executeGuarded("POST", "image.create", () => (
+      createImage.call(this.client.im?.v1?.image || this.client.im?.image || this.client, {
+        data: {
+          image_type: "message",
+          image: imageBuffer,
+        },
+      })
+    ));
     return normalizeIdentifier(response?.image_key || response?.data?.image_key);
   }
 
@@ -404,18 +492,20 @@ class FeishuClientAdapter {
     }
 
     const getResource = resolveGetMessageResourceMethod(this.client);
-    const response = await getResource.call(
-      this.client.im?.v1?.messageResource || this.client.im?.messageResource || this.client,
-      {
-        params: {
-          type: normalizedType,
-        },
-        path: {
-          message_id: normalizedMessageId,
-          file_key: normalizedFileKey,
-        },
-      }
-    );
+    const response = await this.executeGuarded("GET", "messageResource.get", () => (
+      getResource.call(
+        this.client.im?.v1?.messageResource || this.client.im?.messageResource || this.client,
+        {
+          params: {
+            type: normalizedType,
+          },
+          path: {
+            message_id: normalizedMessageId,
+            file_key: normalizedFileKey,
+          },
+        }
+      )
+    ));
 
     if (filePath) {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -438,10 +528,8 @@ function resolveCreateMessageMethod(client) {
   return fn;
 }
 
-async function callFeishuMessageApi(method, target, payload, apiName) {
-  const response = await method.call(target, payload);
-  assertFeishuBusinessOk(response, apiName);
-  return response;
+async function callFeishuMessageApi(adapter, httpMethod, method, target, payload, apiName) {
+  return adapter.callSdk(httpMethod, apiName, () => method.call(target, payload));
 }
 
 function resolveReplyMessageMethod(client) {
@@ -578,6 +666,116 @@ function assertFeishuBusinessOk(response, apiName) {
   }
 }
 
+function defaultSleep(delayMs) {
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+function extractHttpStatus(error) {
+  const candidates = [
+    error?.httpStatus,
+    error?.response?.status,
+    error?.status,
+    error?.statusCode,
+    error?.response?.statusCode,
+  ];
+  for (const candidate of candidates) {
+    const status = Number(candidate);
+    if (Number.isFinite(status) && status > 0) {
+      return status;
+    }
+  }
+  return 0;
+}
+
+function extractFeishuCode(error) {
+  const candidates = [
+    error?.feishuCode,
+    error?.response?.data?.code,
+    error?.data?.code,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null || candidate === "") {
+      continue;
+    }
+    const code = Number(candidate);
+    if (Number.isFinite(code)) {
+      return code;
+    }
+  }
+  return 0;
+}
+
+function extractErrorCode(error) {
+  return normalizeIdentifier(error?.code) || normalizeIdentifier(error?.cause?.code);
+}
+
+function extractRetryAfterMs(error) {
+  const headers = error?.response?.headers || error?.headers || {};
+  const raw = headers["retry-after"] ?? headers["Retry-After"];
+  if (raw === undefined || raw === null || raw === "") {
+    return 0;
+  }
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const timestamp = Date.parse(raw);
+  if (Number.isFinite(timestamp)) {
+    return Math.max(0, timestamp - Date.now());
+  }
+  return 0;
+}
+
+function isRateLimitError(error) {
+  return extractHttpStatus(error) === 429
+    || extractFeishuCode(error) === FEISHU_RATE_LIMIT_CODE;
+}
+
+function isTransientNetworkError(error) {
+  return TRANSIENT_NETWORK_CODES.has(extractErrorCode(error));
+}
+
+function isServerError(error) {
+  const status = extractHttpStatus(error);
+  return status >= 500 && status < 600;
+}
+
+/**
+ * Return a retry reason when `error` is safe to retry for the given method,
+ * otherwise null. Explicit 429 is retryable for every method; transient
+ * network failures and 5xx are only retried for idempotent GET.
+ */
+function isRetryableRequestError(error, httpMethod) {
+  if (isRateLimitError(error)) {
+    return "rate-limit";
+  }
+  if (String(httpMethod || "").toUpperCase() !== "GET") {
+    return null;
+  }
+  if (isTransientNetworkError(error)) {
+    return "network";
+  }
+  if (isServerError(error)) {
+    return "server";
+  }
+  return null;
+}
+
+function computeRetryDelayMs(retryAfterMs, attempt, options = {}) {
+  const baseDelayMs = Number.isFinite(options.baseDelayMs) ? options.baseDelayMs : DEFAULT_BASE_DELAY_MS;
+  const maxDelayMs = Number.isFinite(options.maxDelayMs) ? options.maxDelayMs : DEFAULT_MAX_DELAY_MS;
+  const exponential = Math.min(maxDelayMs, baseDelayMs * (2 ** Math.max(0, attempt)));
+  const retryAfter = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0;
+  return Math.max(exponential, Math.min(maxDelayMs, retryAfter));
+}
+
+function createRateLimitResponseError(response, label) {
+  const error = new Error(`Feishu ${label} rate limited`);
+  error.feishuCode = FEISHU_RATE_LIMIT_CODE;
+  error.headers = response?.headers || {};
+  return error;
+}
+
 function normalizeFileName(fileName) {
   return typeof fileName === "string" && fileName.trim() ? fileName.trim() : "file";
 }
@@ -591,4 +789,7 @@ module.exports = {
   FeishuClientAdapter,
   extractCardChatId,
   patchWsClientForCardCallbacks,
+  isRetryableRequestError,
+  computeRetryDelayMs,
+  extractRetryAfterMs,
 };

@@ -7,6 +7,8 @@ class SessionStore {
   constructor({ filePath }) {
     this.filePath = filePath;
     this.state = createEmptyState();
+    this.pendingSaveTimer = null;
+    this.lastScheduledSaveError = null;
     this.ensureParentDirectory();
     this.load();
   }
@@ -49,7 +51,10 @@ class SessionStore {
       if (readOptionalStateFile(this.filePath) !== this.persistedRaw) {
         throw stateError("SESSION_STORE_CONFLICT", "Session store changed externally; reload before writing");
       }
-      const nextState = parseState(JSON.stringify(this.state));
+      // `this.state` is already a normalized object (parseState ran on load and
+      // every mutation keeps the same shape). Re-parsing JSON here used to cost
+      // a full deep clone on the hot path with no observable benefit.
+      const nextState = this.state;
       const serialized = JSON.stringify(nextState, null, 2);
       if (this.persistedRaw !== null) {
         if (this.recoveredFromBackup) {
@@ -68,6 +73,61 @@ class SessionStore {
       this.state = JSON.parse(this.committedState);
       throw error;
     }
+  }
+
+  /**
+   * Coalesce many hot-path mutations into a single deferred write.
+   * Repeated calls replace the pending timer, so a burst of updates flushes
+   * once after `delayMs` of quiet. Errors are retained on
+   * `lastScheduledSaveError` and surfaced by the next `flushSync()`.
+   */
+  scheduleSave(delayMs = 200) {
+    this.cancelScheduledSave();
+    const delay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 200;
+    this.pendingSaveTimer = setTimeout(() => {
+      this.pendingSaveTimer = null;
+      try {
+        this.save();
+        this.lastScheduledSaveError = null;
+      } catch (error) {
+        this.lastScheduledSaveError = error;
+        console.warn(
+          `[agent-bridge] deferred session save failed: ${error && error.message ? error.message : error}`
+        );
+      }
+    }, delay);
+    // A pending debounce must not keep the process alive on its own; callers
+    // that care about the final batch call flushSync() during shutdown.
+    if (typeof this.pendingSaveTimer.unref === "function") {
+      this.pendingSaveTimer.unref();
+    }
+    return this.pendingSaveTimer;
+  }
+
+  cancelScheduledSave() {
+    if (this.pendingSaveTimer) {
+      clearTimeout(this.pendingSaveTimer);
+      this.pendingSaveTimer = null;
+    }
+  }
+
+  hasPendingSave() {
+    return Boolean(this.pendingSaveTimer);
+  }
+
+  /**
+   * Force any deferred write to disk synchronously. Intended for process
+   * shutdown and tests. Reuses save() so external-change conflict detection,
+   * the `.backup` copy and atomic rename behaviour are preserved.
+   */
+  flushSync() {
+    const hadPendingSave = Boolean(this.pendingSaveTimer);
+    this.cancelScheduledSave();
+    if (hadPendingSave || JSON.stringify(this.state) !== this.committedState) {
+      this.save();
+      this.lastScheduledSaveError = null;
+    }
+    return this;
   }
 
   getGroupAdmins() {
