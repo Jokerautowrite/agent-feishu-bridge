@@ -32,28 +32,39 @@ async function handleStopCommand(runtime, normalized) {
     return;
   }
 
+  const canceledCount = runtime.threadFollowUps?.get(threadId)?.length || 0;
+  runtime.threadFollowUps?.delete(threadId);
+  const canceledNotice = canceledCount ? `\n\n已同时取消 ${canceledCount} 条排队消息。` : "";
+
+  const cleanupInterruptedTurn = () => {
+    const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
+    if (!runtime.settlingTurnByThreadId?.has(threadId)
+      && (!activeTurnId || activeTurnId === turnId)) {
+      runtime.cleanupThreadRuntimeState(threadId);
+    }
+  };
   try {
     await runtime.codex.sendRequest("turn/interrupt", {
       threadId,
       turnId,
     });
-    runtime.cleanupThreadRuntimeState(threadId);
+    cleanupInterruptedTurn();
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: "已发送停止请求，并已清理飞书端运行状态。可以继续发新消息。",
+      text: `已发送停止请求，并已清理飞书端运行状态。可以继续发新消息。${canceledNotice}`,
     });
   } catch (error) {
-    runtime.cleanupThreadRuntimeState(threadId);
+    cleanupInterruptedTurn();
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: `${formatFailureText("停止请求未确认", error)}\n\n我已先清理飞书端运行状态，你可以继续发消息；如果终端侧仍在跑，建议稍后再发一次 /stop。`,
+      text: `${formatFailureText("停止请求未确认", error)}\n\n我已先清理飞书端运行状态，你可以继续发消息；如果终端侧仍在跑，建议稍后再发一次 /stop。${canceledNotice}`,
     });
   }
 }
 
-function handleCodexMessage(runtime, message) {
+function handleCodexMessage(runtime, message, onThreadIdle) {
   // 迟到 / 串轮的旧 turn 终态（完成/失败/取消/流断开）：
   // 一旦与本窗口当前 run 的 turn 不一致，就整条丢弃——既不投递飞书，
   // 也不清理运行态。否则旧终态会把新 turn 的 pendingChatContext、
@@ -86,6 +97,17 @@ function handleCodexMessage(runtime, message) {
     ),
     terminalFailureText: getRememberedTerminalError(runtime, message),
   });
+
+  const settlingThreadId = outbound && isTerminalTurnMessage(message) ? outbound.payload.threadId : "";
+  const settledTurnId = settlingThreadId && (outbound.payload.turnId
+    || runtime.activeTurnIdByThreadId.get(settlingThreadId) || "");
+  let settlement;
+  if (settlingThreadId) {
+    const settling = runtime.settlingTurnByThreadId ||= new Map();
+    if (settledTurnId && settling.get(settlingThreadId)?.turnId === settledTurnId) return;
+    settlement = { turnId: settledTurnId };
+    settling.set(settlingThreadId, settlement);
+  }
 
   codexMessageUtils.trackAssistantDeltaReceipt(runtime.assistantDeltaSeenByRunKey, message);
   const tokenUsageChanged = trackLatestTokenUsage(runtime, message);
@@ -124,21 +146,17 @@ function handleCodexMessage(runtime, message) {
     });
   }
 
-  const shouldCleanupThreadState = isTerminalTurnMessage(message);
-  // 本轮终态回执对应的 turn id（可能来自 message 本身，也可能在上面从 active 表补全）。
-  const deliveredTurnId = String(outbound.payload.turnId || "");
   runtime.deliverToFeishu(outbound)
     .catch((error) => {
       console.error(`[codex-im] failed to deliver Feishu message: ${error.message}`);
     })
     .finally(() => {
-      if (!shouldCleanupThreadState || !threadId) {
-        return;
-      }
+      if (!settlement || runtime.settlingTurnByThreadId.get(threadId) !== settlement) return;
+      runtime.settlingTurnByThreadId.delete(threadId);
       // 迟到的旧 turn 终态（投递被 await/排队拖慢）不得清掉已经开始的下一轮：
       // 否则新 turn 会被"提前收口"，飞书端表现为新任务没有下文。
       const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId) || "";
-      if (activeTurnId && deliveredTurnId && activeTurnId !== deliveredTurnId) {
+      if (activeTurnId && settledTurnId && activeTurnId !== settledTurnId) {
         return;
       }
       forgetTerminalError(runtime, message);
@@ -146,6 +164,7 @@ function handleCodexMessage(runtime, message) {
         console.error(`[codex-im] failed to clear pending reaction: ${error.message}`);
       });
       runtime.cleanupThreadRuntimeState(threadId);
+      onThreadIdle?.(runtime, threadId);
     });
 }
 

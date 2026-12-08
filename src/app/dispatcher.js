@@ -147,7 +147,6 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
       return;
     }
   }
-  let retriedOnce = false;
   const { threadId } = await runtime.resolveWorkspaceThreadState({
     bindingKey,
     workspaceRoot,
@@ -155,8 +154,17 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
     autoSelectThread: true,
   });
 
-  if (threadId && runtime.activeTurnIdByThreadId.has(threadId)) {
-    if (runtime.pendingApprovalByThreadId.has(threadId)) {
+  const message = { bindingKey, workspaceRoot, normalized, threadId };
+  if (!threadId) return startWorkspaceTurn(runtime, message);
+  return queueThreadMessageOperation(runtime, threadId, () => followUpOrStartTurn(runtime, message));
+}
+
+async function followUpOrStartTurn(runtime, message) {
+  const { threadId, normalized } = message;
+  const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
+  const settling = runtime.settlingTurnByThreadId?.has(threadId);
+  if (activeTurnId || settling || runtime.threadFollowUps?.has(threadId)) {
+    if (!settling && runtime.pendingApprovalByThreadId.has(threadId)) {
       const prompted = await runtime.sendApprovalPrompt({
         threadId,
         normalized,
@@ -173,8 +181,13 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
       return;
     }
     if (runtime.config.activeTurnFollowUpMode === "steer") {
-      await steerActiveTurn(runtime, { threadId, normalized });
-      return;
+      if (settling || runtime.threadFollowUps?.has(threadId) || typeof runtime.codex.steerTurn !== "function") {
+        return enqueueThreadFollowUp(runtime, message);
+      }
+      const result = await steerActiveTurn(runtime, { threadId, normalized });
+      if (result !== "turn-changed") return;
+      if (isThreadBusy(runtime, threadId)) return enqueueThreadFollowUp(runtime, message);
+      return startWorkspaceTurn(runtime, message, { replay: true });
     }
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -184,12 +197,21 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
     return;
   }
 
+  return startWorkspaceTurn(runtime, message);
+}
+
+async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normalized, threadId }, { replay = false } = {}) {
   runtime.setPendingBindingContext(bindingKey, normalized);
   if (threadId) {
     runtime.setPendingThreadContext(threadId, normalized);
   }
 
-  await runtime.addPendingReaction(bindingKey, normalized.messageId);
+  try {
+    await runtime.addPendingReaction(bindingKey, normalized.messageId);
+  } catch (error) {
+    if (!replay) throw error;
+    console.warn(`[codex-im] failed to add reaction for follow-up: ${error.message}`);
+  }
 
   let resolvedThreadId = null;
   try {
@@ -203,8 +225,7 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
   } catch (error) {
     // ── app-server 重启瞬间，在途请求会被 'Chuang app-server socket closed'
     //    拒绝；对 socket 生命周期错误自动重试一次（等重连循环恢复再发）。
-    if (isSocketLifecycleError(error) && !retriedOnce) {
-      retriedOnce = true;
+    if (!replay && isSocketLifecycleError(error)) {
       console.warn(`[codex-im] socket 生命周期错误，2s 后重试一次: ${error.message}`);
       await runtime.clearPendingReactionForBinding(bindingKey);
       await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -444,72 +465,72 @@ async function checkGroupCommandAuthorization(runtime, normalized) {
   return false;
 }
 
-async function steerActiveTurn(runtime, { threadId, normalized }) {
-  const expectedTurnId = String(runtime.activeTurnIdByThreadId.get(threadId) || "").trim();
-  if (!expectedTurnId) {
-    await runtime.sendInfoCardMessage({
-      chatId: normalized.chatId,
-      replyToMessageId: normalized.messageId,
-      text: "当前任务刚好已经结束，这条引导没有送进去；请直接再发一次。",
-      kind: "error",
-    });
-    return;
-  }
+function queueThreadMessageOperation(runtime, threadId, task) {
+  const operations = runtime.threadMessageOperations ||= new Map();
+  const operation = (operations.get(threadId) || Promise.resolve()).then(task);
+  const settled = operation.catch(() => undefined).finally(() => {
+    if (operations.get(threadId) === settled) operations.delete(threadId);
+  });
+  operations.set(threadId, settled);
+  return operation;
+}
 
-  const queues = getTurnSteerQueues(runtime);
-  const previous = queues.get(threadId) || Promise.resolve();
-  const submission = previous
-    .catch(() => undefined)
-    .then(async () => {
-      const activeTurnId = String(runtime.activeTurnIdByThreadId.get(threadId) || "").trim();
-      if (activeTurnId !== expectedTurnId) {
-        throw new Error("active turn changed before turn/steer was submitted");
-      }
-      return runtime.codex.steerTurn({
-        threadId,
-        expectedTurnId,
-        text: buildGroupSteerText(normalized),
-        attachments: normalized.attachments || [],
-        clientUserMessageId: normalized.messageId,
-      });
-    });
-  queues.set(threadId, submission);
+function isThreadBusy(runtime, threadId) {
+  return runtime.activeTurnIdByThreadId.has(threadId) || runtime.settlingTurnByThreadId?.has(threadId);
+}
 
-  try {
-    await submission;
-    // 引导已送进当前 turn（不会新起 turn），此时才登记，避免失败也留 pending。
-    runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
-  } catch (error) {
-    // socket 生命周期错误（app-server 重启瞬间）→ 等重连后重试一次。
-    if (isSocketLifecycleError(error)) {
-      console.warn(`[codex-im] turn/steer socket 错误，2s 后重试一次: ${error.message}`);
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+async function enqueueThreadFollowUp(runtime, message) {
+  const { threadId, normalized } = message;
+  const queues = runtime.threadFollowUps ||= new Map();
+  const queue = queues.get(threadId) || [];
+  queue.push(message);
+  queues.set(threadId, queue);
+  drainThreadFollowUps(runtime, threadId);
+  await runtime.sendInfoCardMessage({
+    chatId: normalized.chatId,
+    replyToMessageId: normalized.messageId,
+    text: "📥 已排入下一轮队列，当前任务结束后自动衔接",
+    kind: "progress",
+  });
+}
+
+function drainThreadFollowUps(runtime, threadId) {
+  const next = runtime.threadFollowUps?.get(threadId)?.[0];
+  if (!next || isThreadBusy(runtime, threadId)) return;
+  const { bindingKey, workspaceRoot } = next;
+  queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, () => (
+    queueThreadMessageOperation(runtime, threadId, async () => {
+      const queue = runtime.threadFollowUps?.get(threadId);
+      if (queue?.[0] !== next || isThreadBusy(runtime, threadId)) return;
+      queue.shift();
+      if (!queue.length) runtime.threadFollowUps.delete(threadId);
       try {
-        await runtime.codex.steerTurn({
-          threadId,
-          expectedTurnId,
-          text: buildGroupSteerText(normalized),
-          attachments: normalized.attachments || [],
-          clientUserMessageId: normalized.messageId,
-        });
-        runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
-        await runtime.sendInfoCardMessage({
-          chatId: normalized.chatId,
-          replyToMessageId: normalized.messageId,
-          text: "已收到，正在继续当前任务。",
-        });
-        return;
-      } catch (retryError) {
-        console.warn(`[codex-im] turn/steer retry failed thread=${threadId}: ${retryError.message}`);
-        await runtime.sendInfoCardMessage({
-          chatId: normalized.chatId,
-          replyToMessageId: normalized.messageId,
-          text: buildSteerFailureText(retryError),
-          kind: "error",
-        });
-        return;
+        await startWorkspaceTurn(runtime, next, { replay: true });
+      } catch (error) {
+        // Submission may have reached the backend. Never retry a dequeued message blindly.
+        console.error(`[codex-im] failed to dispatch queued follow-up: ${error.message}`);
+      } finally {
+        if (!isThreadBusy(runtime, threadId) && runtime.threadFollowUps?.get(threadId)?.length) {
+          drainThreadFollowUps(runtime, threadId);
+        }
       }
-    }
+    })
+  ));
+}
+
+async function steerActiveTurn(runtime, { threadId, normalized }) {
+  const expectedTurnId = runtime.activeTurnIdByThreadId.get(threadId);
+  if (!expectedTurnId) return "turn-changed";
+  try {
+    await runtime.codex.steerTurn({
+      threadId,
+      expectedTurnId,
+      text: buildGroupSteerText(normalized),
+      attachments: normalized.attachments || [],
+      clientUserMessageId: normalized.messageId,
+    });
+  } catch (error) {
+    if (isSteerTurnChanged(error)) return "turn-changed";
     console.warn(`[codex-im] turn/steer failed thread=${threadId}: ${error.message}`);
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -518,12 +539,8 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
       kind: "error",
     });
     return;
-  } finally {
-    if (queues.get(threadId) === submission) {
-      queues.delete(threadId);
-    }
   }
-
+  runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
   await runtime.sendInfoCardMessage({
     chatId: normalized.chatId,
     replyToMessageId: normalized.messageId,
@@ -536,7 +553,7 @@ function buildActiveTurnSteerNotice(runtime, threadId) {
   const startedAt = runtime.activeTurnStartedAtByThreadId?.get?.(threadId);
   const elapsed = formatActiveTurnElapsed(startedAt);
   const timing = elapsed ? `当前任务已运行 ${elapsed}，` : "";
-  return `${timing}已把这条消息作为“引导”交给正在运行的任务，会按新要求调整，不会重开任务。`;
+  return `${timing}已把这条消息作为“引导”实时注入当前轮次，会按新要求调整，不会重开任务。`;
 }
 
 function buildActiveTurnBusyNotice(runtime, threadId) {
@@ -590,13 +607,6 @@ function buildGroupSteerText(normalized) {
     + "</group-hard-guard>";
 }
 
-function getTurnSteerQueues(runtime) {
-  if (!(runtime.turnSteerQueueByThreadId instanceof Map)) {
-    runtime.turnSteerQueueByThreadId = new Map();
-  }
-  return runtime.turnSteerQueueByThreadId;
-}
-
 /**
  * 群聊回复 CD：同一群聊在 cooldownMs 内只处理一条普通消息，超出的静默忽略（防刷屏）。
  * 私聊不受限制。
@@ -625,16 +635,15 @@ function checkGroupReplyCooldown(runtime, normalized) {
   return true;
 }
 
+function isSteerTurnChanged(error) {
+  if (error?.code === "STEER_RESULT_UNKNOWN") return false;
+  const message = String(error?.message || "");
+  if (/timeout|timed out|abort|fetch failed|econnreset|socket closed/i.test(message)) return false;
+  return /active turn changed|no (?:longer an? |currently )?active turn|turn (?:is not (?:active|running)|(?:has )?(?:already )?(?:ended|completed))|(?:expected (?:active )?turn id|expectedTurnId).*(?:mismatch|does not match|active turn id)|session [^\s]+ is not running|session (?:has |is )?(?:already )?(?:closed|ended)/i.test(message);
+}
+
 function buildSteerFailureText(error) {
   const message = String(error?.message || "").toLowerCase();
-  if (
-    message.includes("expectedturnid")
-    || message.includes("active turn changed")
-    || message.includes("no active turn")
-    || message.includes("turn is not active")
-  ) {
-    return "当前任务已先一步结束，这条引导没有送进去；请直接再发一次。";
-  }
   if (
     message.includes("cannot accept same-turn steering")
     || message.includes("not steerable")
@@ -643,7 +652,7 @@ function buildSteerFailureText(error) {
   ) {
     return "这轮正处在不能中途引导的阶段，这条没有送进去；请等它收口，或发送 `/stop` 后重新发。";
   }
-  return "引导发送失败，这条没有交给当前任务；请直接再发一次，或发送 `/stop` 后重试。";
+  return "未能确认这条引导已提交到当前任务；为避免重复执行，没有自动重试。";
 }
 
 function buildUnsupportedMessageText(messageType) {
@@ -675,7 +684,7 @@ async function onFeishuCardAction(runtime, data) {
 }
 
 function onCodexMessage(runtime, message) {
-  eventsRuntime.handleCodexMessage(runtime, message);
+  eventsRuntime.handleCodexMessage(runtime, message, drainThreadFollowUps);
 }
 
 /**

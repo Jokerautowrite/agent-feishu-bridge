@@ -9,11 +9,18 @@ async function main() {
   client.running.set("session-1", run);
   client.log = () => {};
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => { throw new Error("fetch failed"); };
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error("fetch failed"); };
   try {
     await assert.rejects(
       client.steerTurn({ threadId: "session-1", expectedTurnId: "turn-1", text: "next instruction" }),
       /注入引导消息失败/
+    );
+    assert.equal(calls, 1, "an unknown POST outcome must not be retried");
+    globalThis.fetch = async () => ({ ok: false, status: 503 });
+    await assert.rejects(
+      client.steerTurn({ threadId: "session-1", expectedTurnId: "turn-1", text: "next instruction" }),
+      /HTTP 503/
     );
   } finally {
     globalThis.fetch = originalFetch;

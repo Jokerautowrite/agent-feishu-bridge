@@ -71,6 +71,12 @@ async function testFreshTurnIsLeftUntouched() {
 async function main() {
   await testStaleTurnIsReleasedAndNotified();
   await testFreshTurnIsLeftUntouched();
+  const queued = createRuntime();
+  queued.activeTurnIdByThreadId.set("queued", "turn-1");
+  queued.activeTurnStartedAtByThreadId.set("queued", Date.now() - 3600000);
+  queued.threadFollowUps = new Map([["queued", [{}]]]);
+  await queued.clearStaleTurns(900000);
+  assert.equal(queued.activeTurnIdByThreadId.get("queued"), "turn-1", "queued work must wait for a backend terminal event");
   const busy = createRuntime();
   busy.activeTurnStartedAtByThreadId.set("busy", Date.now() - 60 * 60 * 1000);
   busy.activeTurnLastActivityAtByThreadId.set("busy", Date.now());
