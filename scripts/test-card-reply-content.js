@@ -5,6 +5,7 @@ const {
   buildCardKitFooter,
   buildCardKitFinalCard,
   buildLegacyReplyCard,
+  disposeReplyRunState,
   flushAssistantReplyCardNow,
   openCardKitCircuit,
   resolveReplyCardEffort,
@@ -311,6 +312,194 @@ function testCardKitCircuitBreakerRecoversAfterCooldown() {
   assert.strictEqual(shouldUseCardKitReply(runtime, entry, 301000), true);
 }
 
+function createCardKitFixture(adapterOverrides = {}) {
+  const runtime = createRuntime();
+  const calls = [];
+  const adapter = {
+    async createCardEntity({ card }) {
+      const cardId = `card-${calls.filter(({ op }) => op === "create").length + 1}`;
+      calls.push({ op: "create", cardId, card });
+      return cardId;
+    },
+    async sendCardByCardId({ cardId }) { return { data: { message_id: `message-${cardId}` } }; },
+    async setCardStreamingMode(args) { calls.push({ op: "settings", ...args }); },
+    async updateCardKitCard(args) { calls.push({ op: "update", ...args }); },
+    async streamCardContent(args) { calls.push({ op: "stream", ...args }); },
+    ...adapterOverrides,
+  };
+  runtime.assistantDeltaSeenByRunKey = new Map();
+  runtime.requireFeishuAdapter = () => adapter;
+  runtime.clearPendingReactionForThread = async () => {};
+  runtime.disposeReplyRunState = (key, threadId) => disposeReplyRunState(runtime, key, threadId);
+  return { runtime, adapter, calls };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function createCardRun(runtime, name) {
+  const context = { threadId: `thread-${name}`, turnId: `turn-${name}`, chatId: `chat-${name}` };
+  const key = `${context.threadId}:${context.turnId}`;
+  return {
+    ...context,
+    key,
+    get entry() { return runtime.replyCardByRunKey.get(key); },
+    write: (text, options = {}) => upsertAssistantReplyCard(runtime, {
+      ...context, text, state: "streaming", deferFlush: true, ...options,
+    }),
+    flush: () => flushAssistantReplyCardNow(runtime, context),
+  };
+}
+
+async function testCardKitTimeoutIsLocalAndReplacesExpiredEntity() {
+  const { runtime, adapter, calls } = createCardKitFixture();
+  const first = createCardRun(runtime, "expired");
+  const other = createCardRun(runtime, "healthy");
+  for (const run of [first, other]) {
+    await run.write("开始");
+    await run.flush();
+  }
+  const expired = first.entry.cardKitCardId;
+  const healthy = other.entry.cardKitCardId;
+  for (const operation of ["streamCardContent", "setCardStreamingMode", "updateCardKitCard"]) {
+    const original = adapter[operation];
+    adapter[operation] = async (args) => {
+      await original(args);
+      if (args.cardId === expired) {
+        throw new Error("Feishu CardKit failed: 200850 card streaming timeout");
+      }
+    };
+  }
+  await first.write("，继续处理");
+  await first.flush();
+  const replacement = first.entry.cardKitCardId;
+  assert.notEqual(replacement, expired);
+  assert.ok(first.entry.cardKitGeneration > 0);
+  assert.deepEqual(calls.filter(({ cardId, sequence }) => cardId === expired && sequence)
+    .map(({ op, sequence }) => [op, sequence]), [["stream", 1], ["settings", 2], ["update", 3]]);
+  const created = calls.find(({ cardId, op }) => cardId === replacement && op === "create");
+  assert.equal(created.card.config.streaming_mode, false);
+  assert.match(collectCardText(created.card.body), /开始，继续处理/);
+  assert.equal(runtime.cardKitCircuitOpenUntil, 0);
+  assert.equal(runtime.cardKitCircuitLastReason, "");
+  await other.write("，仍在流式输出");
+  await other.flush();
+  assert.equal(calls.at(-1).op, "stream");
+  assert.equal(calls.at(-1).cardId, healthy);
+  first.entry.cardKitCreatedAt -= 6 * 60 * 60 * 1000;
+  await first.write("，后续输出");
+  await first.flush();
+  assert.equal(calls.at(-1).op, "update");
+  assert.equal(calls.at(-1).cardId, replacement);
+  assert.equal(calls.at(-1).sequence, 1);
+  assert.match(collectCardText(calls.at(-1).card.body), /开始，继续处理，后续输出/);
+}
+
+async function testCardKitAgedCutoverAndTerminalRace() {
+  const { runtime, adapter, calls } = createCardKitFixture();
+  const run = createCardRun(runtime, "aged");
+  await run.write("开头");
+  await run.flush();
+  const originalCard = run.entry.cardKitCardId;
+  const stop = deferred();
+  const enteredStop = deferred();
+  const update = deferred();
+  const enteredUpdate = deferred();
+  const setMode = adapter.setCardStreamingMode;
+  adapter.setCardStreamingMode = async (args) => {
+    await setMode(args);
+    enteredStop.resolve();
+    return stop.promise;
+  };
+  const updateCard = adapter.updateCardKitCard;
+  adapter.updateCardKitCard = async (args) => {
+    await updateCard(args);
+    enteredUpdate.resolve();
+    return update.promise;
+  };
+  run.entry.cardKitCreatedAt -= 7.5 * 60 * 1000;
+  const cutting = run.flush();
+  await enteredStop.promise;
+  assert.equal(run.entry.cardKitGeneration, 1);
+  await run.write("切换期间的进度提示", { mode: "progress" });
+  const completed = run.write("，收尾", { state: "completed", resetText: true });
+  stop.resolve();
+  await enteredUpdate.promise;
+  const tail = run.write("，末尾一字");
+  await run.write("迟到进度提示", { mode: "progress" });
+  update.resolve();
+  const receipts = await Promise.all([cutting, completed, tail]);
+  const writes = calls.filter(({ sequence }) => sequence);
+  assert.deepEqual(writes.map(({ op, sequence }) => [op, sequence]), [["settings", 1], ["update", 2], ["update", 3]]);
+  assert.ok(writes.every(({ cardId }) => cardId === originalCard));
+  assert.equal(writes[0].streamingMode, false);
+  assert.equal(writes.at(-1).card.config.streaming_mode, false);
+  assert.match(collectCardText(writes.at(-1).card.body), /开头，收尾，末尾一字/);
+  assert.ok(receipts.every(({ providerReceipt }) => providerReceipt === `message-${originalCard}`));
+  assert.equal(run.entry, undefined);
+}
+
+async function testCardKitContinuationFailurePreservesFinalCard() {
+  const { runtime, adapter, calls } = createCardKitFixture();
+  const run = createCardRun(runtime, "chunks");
+  const text = Array.from({ length: 180 }, (_, i) => `第 ${i + 1} 段：${"这是用来验证分片续发的测试文本。".repeat(4)}`)
+    .join("\n\n");
+  let attempts = 0;
+  adapter.sendInteractiveCard = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("synthetic continuation failure");
+    return { data: { message_id: `message-chunk-${attempts}` } };
+  };
+  await assert.rejects(run.write(text, { state: "completed" }), /synthetic continuation failure/);
+  assert.equal(run.entry.messageId, "message-card-1");
+  assert.equal(run.entry.fallbackUsed, false);
+  assert.equal(runtime.cardKitCircuitOpenUntil, 0);
+  assert.deepEqual(await run.flush(), { providerReceipt: "message-card-1" });
+  assert.equal(calls.length, 1, "retry must not rewrite the acknowledged final card");
+  assert.equal(run.entry, undefined);
+  assert.equal(attempts, 2, "retry sends the failed continuation again");
+}
+
+async function testLateCardKitAcknowledgmentsCannotTouchReplacementRun() {
+  for (const rejectOldWrite of [false, true]) {
+    const { runtime, adapter, calls } = createCardKitFixture();
+    const run = createCardRun(runtime, "rebound");
+    await run.write("旧内容");
+    await run.flush();
+    const oldEntry = run.entry;
+    const oldWrite = deferred();
+    adapter.streamCardContent = () => oldWrite.promise;
+    await run.write("，旧尾字");
+    const oldFlush = run.flush();
+    runtime.disposeReplyRunState(run.key, run.threadId);
+    await run.write("新内容");
+    const create = adapter.createCardEntity;
+    const newCreate = deferred();
+    adapter.createCardEntity = async (args) => {
+      await newCreate.promise;
+      return create(args);
+    };
+    const replacement = run.entry;
+    const newFlush = run.flush();
+    const newInFlight = runtime.replyFlushInFlightByRunKey.get(run.key);
+    if (rejectOldWrite) oldWrite.reject({ code: 200850 });
+    else oldWrite.resolve();
+    await oldFlush;
+    assert.equal(run.entry, replacement);
+    assert.equal(oldEntry.cardKitLastStreamedText, "旧内容");
+    assert.equal(runtime.replyFlushInFlightByRunKey.get(run.key), newInFlight);
+    assert.equal(runtime.cardKitCircuitOpenUntil, 0);
+    newCreate.resolve();
+    await newFlush;
+    assert.notEqual(run.entry.cardKitCardId, oldEntry.cardKitCardId);
+    assert.match(collectCardText(calls.at(-1).card.body), /新内容/);
+  }
+}
+
 async function testContextFooterWarnings() {
   const runtime = createRuntime();
   const threadId = "thread-context";
@@ -406,6 +595,10 @@ function testLongCompletedOutputShowsSemanticConclusion() {
   await testPublicReasoningSummaryAppearsInCardKitPanel();
   testAttachmentClassification();
   testCardKitCircuitBreakerRecoversAfterCooldown();
+  await testCardKitTimeoutIsLocalAndReplacesExpiredEntity();
+  await testCardKitAgedCutoverAndTerminalRace();
+  await testCardKitContinuationFailurePreservesFinalCard();
+  await testLateCardKitAcknowledgmentsCannotTouchReplacementRun();
   await testContextFooterWarnings();
   testLongCompletedOutputUsesConfiguredFallbackPercent();
   testLongCompletedOutputShowsSemanticConclusion();
