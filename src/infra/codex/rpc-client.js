@@ -18,6 +18,7 @@ class CodexRpcClient {
     env = process.env,
     codexCommand = "",
     appServerProfile = "",
+    spawnArgs = [],
     extraModels = [],
     modelDisplayPrefix = "",
     logLevel = "normal",
@@ -29,6 +30,7 @@ class CodexRpcClient {
     this.env = env;
     this.codexCommand = codexCommand || resolveDefaultCodexCommand(env);
     this.appServerProfile = normalizeNonEmptyString(appServerProfile);
+    this.spawnArgs = normalizeSpawnArgs(spawnArgs);
     this.extraModels = normalizeModelIds(extraModels);
     this.modelDisplayPrefix = normalizeModelDisplayPrefix(modelDisplayPrefix);
     this.logLevel = normalizeLogLevel(logLevel);
@@ -62,7 +64,7 @@ class CodexRpcClient {
 
     for (const command of commandCandidates) {
       try {
-        const spawnSpec = buildSpawnSpec(command, this.appServerProfile);
+        const spawnSpec = buildSpawnSpec(command, this.appServerProfile, this.spawnArgs);
         child = spawn(spawnSpec.command, spawnSpec.args, {
           env: { ...this.env },
           stdio: ["pipe", "pipe", "pipe"],
@@ -302,16 +304,26 @@ class CodexRpcClient {
     return this.sendRequest("turn/steer", params);
   }
 
-  async startThread({ cwd }) {
-    return this.sendRequest("thread/start", buildStartThreadParams(cwd));
+  async startThread({ cwd, model = null } = {}) {
+    const params = buildStartThreadParams(cwd);
+    const normalizedModel = normalizeNonEmptyString(model);
+    if (normalizedModel) {
+      params.model = toBackendModel(normalizedModel, this.modelDisplayPrefix);
+    }
+    return this.sendRequest("thread/start", params);
   }
 
-  async resumeThread({ threadId }) {
+  async resumeThread({ threadId, model = null } = {}) {
     const normalizedThreadId = normalizeNonEmptyString(threadId);
     if (!normalizedThreadId) {
       throw new Error("thread/resume requires a non-empty threadId");
     }
-    return this.sendRequest("thread/resume", { threadId: normalizedThreadId });
+    const params = { threadId: normalizedThreadId };
+    const normalizedModel = normalizeNonEmptyString(model);
+    if (normalizedModel) {
+      params.model = toBackendModel(normalizedModel, this.modelDisplayPrefix);
+    }
+    return this.sendRequest("thread/resume", params);
   }
 
   async listThreads({ cursor = null, limit = 100, sortKey = "updated_at" } = {}) {
@@ -596,14 +608,15 @@ function buildCodexCommandCandidates(configuredCommand) {
   return [DEFAULT_CODEX_COMMAND];
 }
 
-function buildSpawnSpec(command, appServerProfile = "") {
+function buildSpawnSpec(command, appServerProfile = "", extraArgs = []) {
   const normalizedProfile = normalizeNonEmptyString(appServerProfile);
+  const tailArgs = normalizeSpawnArgs(extraArgs);
   if (IS_WINDOWS) {
     const args = ["/c", command];
     if (normalizedProfile) {
       args.push("--profile", normalizedProfile);
     }
-    args.push("app-server");
+    args.push("app-server", ...tailArgs);
     return {
       command: "cmd.exe",
       args,
@@ -614,11 +627,20 @@ function buildSpawnSpec(command, appServerProfile = "") {
   if (normalizedProfile) {
     args.push("--profile", normalizedProfile);
   }
-  args.push("app-server");
+  args.push("app-server", ...tailArgs);
   return {
     command,
     args,
   };
+}
+
+function normalizeSpawnArgs(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .map((item) => (typeof item === "string" ? item : String(item ?? "")))
+    .filter((item) => item.length > 0);
 }
 
 function normalizeNonEmptyString(value) {

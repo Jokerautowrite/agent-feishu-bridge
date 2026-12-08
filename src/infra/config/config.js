@@ -1,3 +1,4 @@
+const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { normalizeLogLevel } = require("../../shared/log-level");
@@ -32,11 +33,36 @@ function readEnv(legacyName) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function readCodexProvidersConfig() {
+  const file = readEnv("AGENT_BRIDGE_CODEX_PROVIDERS_FILE")
+    || path.join(os.homedir(), ".config/agent-bridge/codex-providers.json");
+  try {
+    if (!fs.existsSync(file)) {
+      return { providers: null, default: "", defaultModel: "", file };
+    }
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    return {
+      providers: raw && typeof raw.providers === "object" ? raw.providers : null,
+      default: typeof raw.default === "string" ? raw.default.trim() : "",
+      defaultModel: typeof raw.defaultModel === "string" ? raw.defaultModel.trim() : "",
+      file,
+    };
+  } catch (error) {
+    console.error(`[codex-im] failed to read codex providers file ${file}: ${error.message}`);
+    return { providers: null, default: "", defaultModel: "", file };
+  }
+}
+
 function readConfig() {
   const mode = process.argv[2] || "";
+  const providerConfig = readCodexProvidersConfig();
 
   return {
     mode,
+    codexProviders: providerConfig.providers,
+    codexDefaultProvider: providerConfig.default,
+    codexDefaultModel: providerConfig.defaultModel,
+    codexProvidersFile: providerConfig.file,
     workspaceAllowlist: readListEnv(readCompatEnv("CODEX_IM_WORKSPACE_ALLOWLIST")),
     defaultProjectsRoot: readEnv("CODEX_IM_PROJECTS_ROOT")
       || path.join(os.homedir(), "projects"),
@@ -58,7 +84,7 @@ function readConfig() {
     codexEndpoint: readEnv("CODEX_IM_CODEX_ENDPOINT"),
     codexCommand: readEnv("CODEX_IM_CODEX_COMMAND"),
     codexAppServerProfile: readEnv("CODEX_IM_CODEX_APP_SERVER_PROFILE"),
-    defaultCodexModel: readEnv("CODEX_IM_DEFAULT_CODEX_MODEL"),
+    defaultCodexModel: providerConfig.defaultModel || readEnv("CODEX_IM_DEFAULT_CODEX_MODEL"),
     extraCodexModels: readListEnv(readCompatEnv("AGENT_BRIDGE_EXTRA_CODEX_MODELS")),
     modelDisplayPrefix: readEnv("AGENT_BRIDGE_MODEL_DISPLAY_PREFIX"),
     defaultCodexEffort: readEnv("CODEX_IM_DEFAULT_CODEX_EFFORT"),
@@ -119,6 +145,17 @@ function readConfig() {
     deliveryLedgerCli: readEnv("CODEX_IM_DELIVERY_LEDGER_CLI"),
     deliveryLedgerPath: readEnv("AGENT_HUB_DELIVERY_LEDGER"),
     deliveryLedgerNamespace: readEnv("CODEX_IM_DELIVERY_LEDGER_NAMESPACE"),
+    proactiveOutboxDir: readEnv("AGENT_BRIDGE_PROACTIVE_OUTBOX_DIR")
+      || readEnv("CHUANG_PROACTIVE_OUTBOX_DIR"),
+    proactivePollSeconds: readPositiveIntEnv(
+      readCompatEnv("AGENT_BRIDGE_PROACTIVE_POLL_SECONDS"),
+      60
+    ),
+    proactiveDryRun: readBooleanEnv(
+      readCompatEnv("AGENT_BRIDGE_PROACTIVE_DRY_RUN"),
+      false
+    ),
+    proactiveChatId: readEnv("AGENT_BRIDGE_PROACTIVE_CHAT_ID"),
     attachmentsDir: readEnv("CODEX_IM_ATTACHMENTS_DIR")
       || path.join(os.homedir(), ".codex-feishu-bridge", "attachments"),
     attachmentExportDir: readEnv("CODEX_IM_ATTACHMENT_EXPORT_DIR"),

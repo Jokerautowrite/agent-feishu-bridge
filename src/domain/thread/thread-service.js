@@ -83,7 +83,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
   }
 
   try {
-    await ensureThreadResumed(runtime, threadId);
+    await ensureThreadResumed(runtime, threadId, codexParams.model);
     await runtime.codex.sendUserMessage({
       threadId,
       text: buildMessageWithBridgeCapabilities(normalized),
@@ -153,9 +153,12 @@ async function getOrCreateWorkspaceThread(runtime, { bindingKey, workspaceRoot, 
 }
 
 async function createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized }) {
-  const response = await runtime.codex.startThread({
-    cwd: workspaceRoot,
-  });
+  const codexParams = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+  const startArgs = { cwd: workspaceRoot };
+  if (codexParams.model) {
+    startArgs.model = codexParams.model;
+  }
+  const response = await runtime.codex.startThread(startArgs);
   console.log(`[codex-im] thread/start ok workspace=${workspaceRoot}`);
 
   const resolvedThreadId = codexMessageUtils.extractThreadId(response);
@@ -176,13 +179,17 @@ async function createWorkspaceThread(runtime, { bindingKey, workspaceRoot, norma
   return resolvedThreadId;
 }
 
-async function ensureThreadResumed(runtime, threadId) {
+async function ensureThreadResumed(runtime, threadId, model = null) {
   const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
   if (!normalizedThreadId || runtime.resumedThreadIds.has(normalizedThreadId)) {
     return null;
   }
 
-  const response = await runtime.codex.resumeThread({ threadId: normalizedThreadId });
+  const resumeArgs = { threadId: normalizedThreadId };
+  if (model) {
+    resumeArgs.model = model;
+  }
+  const response = await runtime.codex.resumeThread(resumeArgs);
   runtime.resumedThreadIds.add(normalizedThreadId);
   console.log(`[codex-im] thread/resume ok thread=${normalizedThreadId}`);
   return response;
@@ -363,7 +370,8 @@ async function switchThreadById(runtime, normalized, threadId, { replyToMessageI
     }
 
     const resolvedWorkspaceRoot = selectedThread.cwd || workspaceRoot;
-    await ensureThreadResumed(runtime, threadId);
+    const switchParams = runtime.getCodexParamsForWorkspace(bindingKey, resolvedWorkspaceRoot);
+    await ensureThreadResumed(runtime, threadId, switchParams.model);
     runtime.sessionStore.setThreadIdForWorkspace(
       bindingKey,
       resolvedWorkspaceRoot,
@@ -391,6 +399,7 @@ function shouldRecreateThread(error) {
     || message.includes("no rollout found for thread id")
     || message.includes("session not found")
     || message.includes("session get failed")
+    || message.includes("but your current provider is")
     || (message.includes("failed to restore session") && message.includes("404"));
 }
 

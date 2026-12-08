@@ -78,6 +78,13 @@ class SessionStore {
     return { ...(this.state.chatTypesByChatId || {}) };
   }
 
+  listBindings() {
+    return Object.entries(this.state.bindings || {}).map(([bindingKey, binding]) => ({
+      bindingKey,
+      ...(binding && typeof binding === "object" ? binding : {}),
+    }));
+  }
+
   setChatType(chatId, chatType) {
     const normalizedChatId = normalizeValue(chatId);
     const normalizedChatType = normalizeValue(chatType).toLowerCase();

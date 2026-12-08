@@ -55,6 +55,8 @@
     "test:card-content": "node ./scripts/test-card-reply-content.js",
     "test:log-level": "node ./scripts/test-log-level.js",
     "test:delivery-receipts": "node ./scripts/test-delivery-receipt-hook.js",
+    "test:proactive-outbox": "node ./scripts/test-proactive-outbox.js",
+    "test:chuang-progress-reasoning": "node ./scripts/test-chuang-progress-reasoning.js",
     "test:stale-turn-watchdog": "node ./scripts/test-stale-turn-watchdog.js",
     "test:active-turn-steer": "node ./scripts/test-active-turn-steer.js",
     "test:thread-windows": "node ./scripts/test-thread-windows.js && node ./scripts/test-thread-scoped-binding.js",
@@ -87,8 +89,9 @@
     "test:group-authz": "node ./scripts/test-group-authz.js",
     "privacy:scan": "node ./scripts/privacy-scan.js",
     "pack:dry-run": "npm pack --dry-run",
-    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:codex-context-progress && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
-    "test:approval-resolution": "node ./scripts/test-approval-resolution.js && node ./scripts/test-interactions.js && node ./scripts/test-opencode-steer-failure.js"
+    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:codex-context-progress && npm run test:chuang-progress-reasoning && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
+    "test:approval-resolution": "node ./scripts/test-approval-resolution.js && node ./scripts/test-interactions.js && node ./scripts/test-opencode-steer-failure.js",
+    "test:codex-provider-router": "node ./scripts/test-codex-provider-router.js"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.73.0",

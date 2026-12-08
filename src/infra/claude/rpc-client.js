@@ -66,17 +66,19 @@ async function fetchCcSwitchModels(baseUrl = CC_SWITCH_PROXY_BASE_URL) {
     return raw.map((item) => {
       const id = String((typeof item === "string" ? item : item?.id) || "").trim();
       if (!id) return null;
+      const desc = String(
+        (typeof item === "string" ? "" : (item?.magpie_label || item?.description || "")) || ""
+      ).trim();
+      const explicitCtx = typeof item === "string"
+        ? 0
+        : Number(item?.context_window || item?.context_length || item?.contextWindow || 0);
       return {
         id,
         displayName: String(
           (typeof item === "string" ? "" : (item?.display_name || item?.displayName || "")) || ""
         ).trim(),
-        description: String(
-          (typeof item === "string" ? "" : (item?.description || "")) || ""
-        ).trim(),
-        contextWindow: windowFromDescription(
-          String((typeof item === "string" ? "" : (item?.description || "")) || "").trim()
-        ),
+        description: desc,
+        contextWindow: explicitCtx > 0 ? explicitCtx : windowFromDescription(desc),
       };
     }).filter(Boolean);
   } finally {

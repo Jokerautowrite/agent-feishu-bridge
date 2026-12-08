@@ -385,7 +385,8 @@ async function handleMessageCommand(runtime, normalized) {
 
   const currentThread = threads.find((thread) => thread.id === threadId) || { id: threadId };
   runtime.resumedThreadIds.delete(threadId);
-  const resumeResponse = await runtime.ensureThreadResumed(threadId);
+  const messageParams = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+  const resumeResponse = await runtime.ensureThreadResumed(threadId, messageParams.model);
   const recentMessages = codexMessageUtils.extractRecentConversationFromResumeResponse(resumeResponse);
 
   await runtime.sendInfoCardMessage({

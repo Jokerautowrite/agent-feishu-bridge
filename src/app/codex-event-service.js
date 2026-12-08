@@ -88,7 +88,8 @@ function handleCodexMessage(runtime, message) {
   codexMessageUtils.trackAssistantDeltaReceipt(runtime.assistantDeltaSeenByRunKey, message);
   const tokenUsageChanged = trackLatestTokenUsage(runtime, message);
   const toolUsageChanged = trackLatestToolUsage(runtime, message);
-  const reasoningTraceChanged = trackLatestReasoningSummary(runtime, message);
+  const reasoningTraceChanged = trackLatestReasoningSummary(runtime, message)
+    || trackTurnProgressReasoning(runtime, message);
   const progressStepText = extractProgressStepText(message);
   if (progressStepText) {
     refreshStreamingReplyCardForProgress(runtime, message, { stepText: progressStepText });
@@ -486,7 +487,7 @@ function extractProgressStepText(message) {
   if (method !== "turn/progress") {
     return null;
   }
-  const event = message?.params?.event?.event || message?.params?.event || {};
+  const event = extractTurnProgressEvent(message);
   const kind = String(event.kind || "");
   switch (kind) {
     case "step_started": {
@@ -507,6 +508,81 @@ function extractProgressStepText(message) {
     default:
       return null;
   }
+}
+
+function extractTurnProgressEvent(message) {
+  if (message?.method !== "turn/progress") {
+    return {};
+  }
+  const event = message?.params?.event?.event || message?.params?.event;
+  return event && typeof event === "object" ? event : {};
+}
+
+/**
+ * 创的 TerminalEvent 只公开可审计的执行进度，不暴露私有思维链。
+ * 将它映射为桥现有的公开推理摘要，让推理面板显示真实工作过程，
+ * 而不是一直停留在空的“启动判断”。
+ */
+function trackTurnProgressReasoning(runtime, message) {
+  if (message?.method !== "turn/progress") {
+    return false;
+  }
+  const params = message?.params || {};
+  const event = extractTurnProgressEvent(message);
+  const kind = String(event.kind || "").trim();
+  const summary = formatTurnProgressReasoning(event);
+  if (!summary) {
+    return false;
+  }
+  const threadId = String(params?.threadId || "").trim();
+  if (!threadId) {
+    return false;
+  }
+  const turnId = String(
+    params?.turnId
+      || params?.turn?.id
+      || runtime.activeTurnIdByThreadId?.get?.(threadId)
+      || ""
+  ).trim();
+  if (!turnId) {
+    return false;
+  }
+  const stepKey = [
+    kind,
+    event.round || "",
+    event.tool || "",
+    event.title || "",
+  ].filter(Boolean).join("-");
+  return recordReasoningTrace(runtime, {
+    threadId,
+    turnId,
+    itemId: `chuang-progress-${stepKey || "step"}`,
+    summary,
+  });
+}
+
+function formatTurnProgressReasoning(event) {
+  const kind = String(event?.kind || "").trim();
+  const title = String(event?.title || "").trim();
+  const detail = String(event?.detail || "").trim();
+  const activityTitle = String(event?.activity_title || "").trim();
+  const activityDetail = String(event?.activity_detail || "").trim();
+  if (kind === "step_started") {
+    return title ? `准备阶段：${title}${detail ? `，${detail}` : ""}` : "";
+  }
+  if (kind === "model_started") {
+    return "模型开始分析当前任务。";
+  }
+  if (kind === "tool_started") {
+    const label = activityTitle || String(event?.tool || "").trim() || "执行工具";
+    return activityDetail ? `执行：${label}，${activityDetail}` : `执行：${label}`;
+  }
+  if (kind === "tool_finished") {
+    const label = activityTitle || String(event?.tool || "").trim() || "工具";
+    const summaryText = activityDetail || String(event?.summary || "").trim();
+    return summaryText ? `完成：${label}，${summaryText}` : `完成：${label}`;
+  }
+  return "";
 }
 
 function isToolLikeItemType(itemType) {

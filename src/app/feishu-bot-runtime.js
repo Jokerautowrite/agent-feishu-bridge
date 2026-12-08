@@ -7,6 +7,7 @@ const {
   loadBackendClient,
   resolveConfiguredBackend,
 } = require("../infra/backend-registry");
+const { createCodexClient } = require("../infra/codex/provider-router");
 const AGENT_BRIDGE_BACKEND = resolveConfiguredBackend(process.env);
 const CodexRpcClient = loadBackendClient(AGENT_BRIDGE_BACKEND);
 const AGENT_BRIDGE_CAPABILITIES = getBackendCapabilities(AGENT_BRIDGE_BACKEND);
@@ -63,6 +64,7 @@ const runtimeExtensions = require("./runtime-extensions");
 const eventsRuntime = require("./codex-event-service");
 const approvalPolicyRuntime = require("../domain/approval/approval-policy");
 const appDispatcher = require("./dispatcher");
+const { pollProactiveOutboxOnce } = require("./proactive-outbox-runtime");
 const { extractModelCatalogFromListResponse, parseOpenCodeXModelCatalog } = require("../shared/model-catalog");
 const { extractProfileValue } = require("../shared/command-parsing");
 const { DeliveryReceiptHook } = require("./delivery-receipt-hook");
@@ -83,7 +85,7 @@ class FeishuBotRuntime {
   constructor(config = readConfig()) {
     this.config = config;
     this.sessionStore = new SessionStore({ filePath: config.sessionsFile });
-    this.codex = new CodexRpcClient({
+    const codexClientOptions = {
       endpoint: config.codexEndpoint,
       env: process.env,
       codexCommand: config.codexCommand,
@@ -95,7 +97,18 @@ class FeishuBotRuntime {
       turnStartTimeoutMs: config.codexTurnStartTimeoutMs,
       sessionStore: this.sessionStore,
       onTransportFailure: ({ error, source }) => this.handleCodexTransportFailure(error, source),
-    });
+    };
+    const useProviderRouter = AGENT_BRIDGE_BACKEND === "codex"
+      && config.codexProviders
+      && Object.keys(config.codexProviders).length > 0;
+    this.codex = useProviderRouter
+      ? createCodexClient({
+        ...codexClientOptions,
+        codexProviders: config.codexProviders,
+        codexDefaultProvider: config.codexDefaultProvider,
+        defaultCodexModel: config.defaultCodexModel,
+      })
+      : new CodexRpcClient(codexClientOptions);
     this.codexAppServerProfile = config.codexAppServerProfile || "";
     this.lark = null;
     this.client = null;
@@ -161,6 +174,7 @@ class FeishuBotRuntime {
     // bind 到其他目录时适配器会按需补订阅。无需在此额外启动。
     await this.refreshAvailableModelCatalogAtStartup();
     this.startLongConnection();
+    this.startProactiveOutboxPolling();
     this.startStaleTurnWatchdog();
     this.startRuntimeKeepalive();
     console.log(`[codex-im] feishu-bot runtime ready for app ${maskSecret(this.config.feishu.appId)}`);
@@ -392,6 +406,38 @@ class FeishuBotRuntime {
     if (typeof this.staleTurnWatchdog.unref === "function") {
       this.staleTurnWatchdog.unref();
     }
+  }
+
+  startProactiveOutboxPolling() {
+    const outboxDir = String(this.config.proactiveOutboxDir || "").trim();
+    if (!outboxDir || this.proactiveOutboxTimer) {
+      return;
+    }
+    const seconds = Number(this.config.proactivePollSeconds || 60);
+    const poll = () => {
+      pollProactiveOutboxOnce({
+        dir: outboxDir,
+        feishuAdapter: this.requireFeishuAdapter(),
+        sessionStore: this.sessionStore,
+        explicitChatId: this.config.proactiveChatId,
+        dryRun: this.config.proactiveDryRun,
+      }).then((report) => {
+        if (report.sent || report.failed || report.skipped) {
+          console.log(
+            `[codex-im] proactive outbox scanned=${report.scanned} sent=${report.sent} `
+            + `archived=${report.archived} skipped=${report.skipped} failed=${report.failed}`
+          );
+        }
+      }).catch((error) => {
+        console.error(`[codex-im] proactive outbox poll failed: ${error.message}`);
+      });
+    };
+    this.proactiveOutboxTimer = setInterval(poll, seconds * 1000);
+    if (typeof this.proactiveOutboxTimer.unref === "function") {
+      this.proactiveOutboxTimer.unref();
+    }
+    setTimeout(poll, 1000);
+    console.log(`[codex-im] proactive outbox poller enabled every ${seconds}s`);
   }
 
   startRuntimeKeepalive() {
