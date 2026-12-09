@@ -5,12 +5,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-// 模型目录测试用注入的 cc-switch 目录，不依赖本机 cc-switch 与网络
+// 模型目录测试用注入的 Magpie 目录，不依赖本机服务与网络
 const {
   ClaudeRpcClient,
   bareModelName,
-  toCcSwitchModelId,
-  toDisplayModelId,
+  fetchMagpieModels,
+  readClaudeAllowedModels,
+  readClaudeSettingsModels,
 } = require("../src/infra/claude/rpc-client");
 const { SessionStore } = require("../src/infra/storage/session-store");
 
@@ -47,8 +48,8 @@ async function main() {
   const second = await restarted.sendUserMessage({
     threadId,
     text: "second prompt",
-    // 飞书展示用 Chuang 同款格式；桥内部再映射回 cc-switch 原始 id
-    model: "5yuan/deepseek-flash",
+    // Magpie 原生路由 id 必须原样交给 Claude CLI
+    model: "group/claude",
     workspaceRoot: fixture,
   });
   await waitFor(restartedEvents, (event) => event.method === "turn/completed" && event.params.turnId === second.turnId);
@@ -56,13 +57,13 @@ async function main() {
   assert.deepStrictEqual(invocations[1], {
     prompt: "second prompt",
     resumedSessionId: "fake-session",
-    model: "ccs-claude-5yuantoken--deepseek-flash",
-    anthropicBaseUrl: "http://127.0.0.1:15721",
+    model: "group/claude",
+    anthropicBaseUrl: "http://127.0.0.1:3425",
     anthropicModel: "deepseek-flash",
     anthropicAuthTokenSet: true,
   });
 
-  // 第二个渠道（DeepSeek 官方）同样只靠前缀路由：桥不改 base URL、不注入官方 key
+  // 第二个 Magpie 路由 id 同样原样直通：桥不改 base URL、不注入上游 key
   const stackedEvents = [];
   const stackedClient = createClient(
     new SessionStore({ filePath: path.join(fixture, "stacked.json") }),
@@ -73,7 +74,7 @@ async function main() {
   const stacked = await stackedClient.sendUserMessage({
     threadId: stackedThread,
     text: "official prompt",
-    model: "deepseek/deepseek-flash",
+    model: "5yuan/deepseek-v4-pro",
     workspaceRoot: fixture,
   });
   await waitFor(
@@ -84,9 +85,8 @@ async function main() {
   assert.deepStrictEqual(stackedInvocations[0], {
     prompt: "official prompt",
     resumedSessionId: null,
-    // 1M 标记在映射回来的原始 id 上保留：cc-switch 会按它算窗口，转发上游前自己剥掉
-    model: "ccs-claude-deepseek--deepseek-flash[1M]",
-    anthropicBaseUrl: "http://127.0.0.1:15721",
+    model: "5yuan/deepseek-v4-pro",
+    anthropicBaseUrl: "http://127.0.0.1:3425",
     anthropicModel: "deepseek-flash",
     anthropicAuthTokenSet: true,
   });
@@ -111,96 +111,129 @@ async function main() {
   assert(!failedEvents.some((event) => event.method === "turn/completed" && event.params.turnId === failed.turnId));
 
   const modelClient = new ClaudeRpcClient({
-    model: "5yuan/deepseek-v4.1-flash",
-    ccSwitchModels: [
-      { id: "ccs-claude-5yuantoken--deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash（5yuantoken）", contextWindow: 265000 },
-      { id: "ccs-claude-5yuantoken--deepseek-flash", displayName: "DeepSeek Flash（5yuantoken）", contextWindow: 265000 },
-      { id: "ccs-claude-deepseek--deepseek-flash[1M]", displayName: "DeepSeek V4.1 Flash（DeepSeek 官方）", contextWindow: 1000000 },
-      { id: "ccs-claude-deepseek--deepseek-v4-pro[1M]", displayName: "DeepSeek V4 Pro（DeepSeek 官方）", contextWindow: 1000000 },
+    model: "group/claude",
+    magpieModels: [
+      { id: "group/claude", displayName: "小创 · Claude", contextWindow: 1048576 },
+      { id: "group/gemini-4-neon", displayName: "小白 · Agy CLI" },
+      { id: "group/opencode", displayName: "小扣 · OpenCode" },
+      { id: "auto/deepseek-v4-pro", displayName: "DeepSeek V4 Pro" },
+      { id: "5yuan/deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash", contextWindow: 265000 },
+      { id: "5yuan-claude/claude-opus-5-5", displayName: "Claude Opus 5.5", contextWindow: 1000000 },
+    ],
+    allowedModels: [
+      "group/role-claude",
+      "group/role-codex",
+      "claude-opus-5-5",
+      "deepseek-v4.1-flash",
     ],
   });
   modelClient.log = () => {};
   const catalog = await modelClient.listModels();
   const modelIds = catalog.models.map((item) => item.id);
-  assert(modelIds.length > 0, "model catalog must not be empty");
-
-  // 飞书展示格式必须和 Chuang 一致：<渠道>/<模型>，不能出现 cc-switch 内部 id
   assert.deepStrictEqual(modelIds, [
+    "group/claude",
     "5yuan/deepseek-v4.1-flash",
-    "5yuan/deepseek-flash",
-    "deepseek/deepseek-flash",
-    "deepseek/deepseek-v4-pro",
-  ]);
+    "5yuan-claude/claude-opus-5-5",
+  ], "Magpie model ids must be exposed unchanged");
   assert(
     modelIds.every((id) => !id.startsWith("ccs-claude-")),
-    "cc-switch internal ids must never leak into the Feishu model list"
+    "retired CC Switch ids must never appear in the Feishu model list"
   );
   assert(
-    modelIds.every((id) => !id.toLowerCase().startsWith("sub2/")),
-    "model catalog must not expose opencodex sub2/* routes"
+    modelIds.every((id) => !id.startsWith("auto/") && !id.startsWith("group/auto-")),
+    "internal auto routes must never appear in the Claude model list"
   );
-  assert.equal(modelIds[0], "5yuan/deepseek-v4.1-flash", "configured model must lead the catalog");
-  assert.equal(
-    catalog.models.filter((item) => item.isDefault).length,
-    1,
-    "exactly one model must be marked default"
+  assert(
+    !modelIds.includes("group/gemini-4-neon") && !modelIds.includes("group/opencode"),
+    "other agents' Magpie routing groups must not leak into Claude's model list"
   );
-  assert.equal(catalog.models.find((item) => item.isDefault).id, "5yuan/deepseek-v4.1-flash");
+  assert.equal(catalog.models.filter((item) => item.isDefault).length, 1);
+  assert.equal(catalog.models.find((item) => item.isDefault).id, "group/claude");
 
-  // 展示 id ↔ CC Switch 原始 id 必须无损互转
-  assert.equal(
-    toDisplayModelId("ccs-claude-5yuantoken--deepseek-v4.1-flash", [
-      { id: "ccs-claude-5yuantoken--deepseek-v4.1-flash", displayId: "5yuan/deepseek-v4.1-flash" },
-    ]),
-    "5yuan/deepseek-v4.1-flash"
+  // Magpie 换过模型后，Claude settings.json 里的 availableModels 可能一个都不命中：
+  // 此时不能把选择器清空（否则连当前模型都选不回来），应回退完整 Magpie 目录，
+  // 但仍剔除内部 auto 路由。
+  const staleWhitelistClient = new ClaudeRpcClient({
+    model: "group/legacy-not-in-magpie",
+    magpieModels: [
+      { id: "group/claude", displayName: "小创 · Claude" },
+      { id: "group/gemini-4-neon", displayName: "小白 · Agy CLI" },
+      { id: "auto/deepseek-v4-pro", displayName: "auto" },
+    ],
+    allowedModels: ["group/role-claude", "claude-opus-4-8"],
+  });
+  staleWhitelistClient.log = () => {};
+  const staleCatalog = await staleWhitelistClient.listModels();
+  const staleIds = staleCatalog.models.map((item) => item.id);
+  assert(
+    staleIds.includes("group/claude") && staleIds.includes("group/gemini-4-neon"),
+    "a fully stale availableModels whitelist must fall back to the full Magpie catalog"
   );
-  assert.equal(
-    toCcSwitchModelId("5yuan/deepseek-v4.1-flash", [
-      { id: "ccs-claude-5yuantoken--deepseek-v4.1-flash", displayId: "5yuan/deepseek-v4.1-flash", upstream: "deepseek-v4.1-flash" },
-    ]),
-    "ccs-claude-5yuantoken--deepseek-v4.1-flash"
+  assert(
+    staleIds.every((id) => !id.startsWith("auto/")),
+    "internal auto routes must stay excluded even in fallback mode"
   );
-  assert.equal(
-    toCcSwitchModelId("deepseek/deepseek-flash", [
-      { id: "ccs-claude-deepseek--deepseek-flash[1M]", displayId: "deepseek/deepseek-flash", upstream: "deepseek-flash" },
-    ]),
-    "ccs-claude-deepseek--deepseek-flash[1M]",
-    "the 1M marker must survive the display→CLI mapping"
-  );
-  // 历史会话里的原始 id 也要能继续用
-  assert.equal(
-    toCcSwitchModelId("ccs-claude-deepseek--deepseek-v4-pro[1M]", [
-      { id: "ccs-claude-deepseek--deepseek-v4-pro[1M]", displayId: "deepseek/deepseek-v4-pro", upstream: "deepseek-v4-pro" },
-    ]),
-    "ccs-claude-deepseek--deepseek-v4-pro[1M]"
-  );
-  // 裸名撞多个渠道时不许瞎猜
-  assert.throws(
-    () => toCcSwitchModelId("deepseek-flash", [
-      { id: "ccs-claude-5yuantoken--deepseek-flash", displayId: "5yuan/deepseek-flash", upstream: "deepseek-flash" },
-      { id: "ccs-claude-deepseek--deepseek-flash[1M]", displayId: "deepseek/deepseek-flash", upstream: "deepseek-flash" },
-    ]),
-    /多个渠道/
-  );
-  // 卡片分母：cc-switch 发布的窗口优先，[1M] 次之，最后才是 CLI 瞎猜的值
+
+  // 卡片分母：Magpie 发布的窗口优先，最后才退回 CLI 报的值。
   const windowClient = new ClaudeRpcClient({
-    model: "5yuan/deepseek-flash",
-    ccSwitchModels: [
-      { id: "ccs-claude-5yuantoken--deepseek-flash", displayName: "x", contextWindow: 265000 },
-      { id: "ccs-claude-deepseek--deepseek-flash[1M]", displayName: "y", contextWindow: 0 },
+    model: "group/claude",
+    magpieModels: [
+      { id: "group/claude", displayName: "x", contextWindow: 1048576 },
+      { id: "5yuan/deepseek-flash", displayName: "y", contextWindow: 0 },
     ],
   });
   windowClient.log = () => {};
   assert.equal(
-    await windowClient.contextWindowForModel("5yuan/deepseek-flash", 1000000),
-    265000,
-    "cc-switch published window must beat the CLI guess"
-  );
-  assert.equal(
-    await windowClient.contextWindowForModel("deepseek/deepseek-flash", 0),
-    1000000
+    await windowClient.contextWindowForModel("group/claude", 265000),
+    1048576,
+    "Magpie published window must beat the CLI guess"
   );
   assert.equal(await windowClient.contextWindowForModel("unknown-model", 200000), 200000);
+
+  // Claude Code 的旧 modelPicker 仍可读取，但不再作为桥的目录或路由来源。
+  const settingsPath = path.join(fixture, "settings.json");
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    modelPicker: {
+      options: [
+        { model: "ccs-claude-5yuantoken--deepseek-v4.1-flash", label: "V4.1 Flash", description: "5yuantoken · 265K" },
+        { model: "ccs-claude-deepseek--deepseek-v4-pro", label: "V4 Pro", description: "DeepSeek · 200K" },
+      ],
+    },
+  }));
+  const settingsModels = readClaudeSettingsModels(settingsPath);
+  assert.deepEqual(settingsModels.map((item) => item.id), [
+    "ccs-claude-5yuantoken--deepseek-v4.1-flash",
+    "ccs-claude-deepseek--deepseek-v4-pro",
+  ]);
+  assert.equal(settingsModels[0].contextWindow, 265000);
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    availableModels: ["group/role-fast", "claude-opus-5-5", "deepseek-v4.1-flash"],
+  }));
+  assert.deepEqual(readClaudeAllowedModels(settingsPath), [
+    "group/role-fast",
+    "claude-opus-5-5",
+    "deepseek-v4.1-flash",
+  ]);
+
+  const requestedUrls = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    requestedUrls.push(String(url));
+    return {
+      ok: true,
+      json: async () => ({ data: [{ id: "group/claude" }] }),
+    };
+  };
+  try {
+    await fetchMagpieModels("http://127.0.0.1:3425");
+    await fetchMagpieModels("http://127.0.0.1:3425/v1");
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert.deepStrictEqual(requestedUrls, [
+    "http://127.0.0.1:3425/v1/models?limit=1000",
+    "http://127.0.0.1:3425/v1/models?limit=1000",
+  ], "Magpie model discovery must not duplicate the /v1 path segment");
 
   console.log("Claude adapter tests passed");
 }
@@ -213,16 +246,15 @@ function createClient(sessionStore, events, invocationPath, extra = {}) {
     sessionStore,
     env: {
       ...process.env,
-      ANTHROPIC_BASE_URL: "http://127.0.0.1:15721",
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:3425",
       ANTHROPIC_AUTH_TOKEN: "test-proxy-token",
       ANTHROPIC_MODEL: "deepseek-flash",
     },
-    // 固定的 cc-switch 目录：测试不依赖本机服务
-    ccSwitchModels: [
-      { id: "ccs-claude-5yuantoken--deepseek-flash", displayName: "deepseek-flash（5yuantoken）", contextWindow: 265000 },
-      { id: "ccs-claude-5yuantoken--deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash（5yuantoken）", contextWindow: 265000 },
-      { id: "ccs-claude-deepseek--deepseek-flash[1M]", displayName: "DeepSeek V4.1 Flash（DeepSeek 官方）", contextWindow: 1000000 },
-      { id: "ccs-claude-deepseek--deepseek-v4-pro[1M]", displayName: "DeepSeek V4 Pro（DeepSeek 官方）", contextWindow: 1000000 },
+    // 固定的 Magpie 目录：测试不依赖本机服务
+    magpieModels: [
+      { id: "group/claude", displayName: "小创 · Claude", contextWindow: 1048576 },
+      { id: "5yuan/deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash", contextWindow: 265000 },
+      { id: "5yuan/deepseek-v4-pro", displayName: "DeepSeek V4 Pro", contextWindow: 265000 },
     ],
     ...extra,
   });

@@ -8,6 +8,10 @@ const keys = [
   "AGENT_BRIDGE_GROUP_SENDER_ALLOWLIST", "CODEX_IM_GROUP_SENDER_ALLOWLIST",
   "AGENT_BRIDGE_DELIVERY_LEDGER_NAMESPACE", "CODEX_IM_DELIVERY_LEDGER_NAMESPACE",
   "AGENT_BRIDGE_MODEL_DISPLAY_PREFIX",
+  "AGENT_BRIDGE_BACKEND",
+  "AGENT_BRIDGE_CODEX_PROVIDERS_FILE",
+  "AGENT_BRIDGE_DEFAULT_CODEX_MODEL",
+  "CODEX_IM_DEFAULT_CODEX_MODEL",
 ];
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 try {
@@ -43,6 +47,21 @@ try {
   );
   assert.strictEqual(readConfig().deliveryLedgerNamespace, "");
   assert.strictEqual(readConfig().modelDisplayPrefix, "");
+  process.env.AGENT_BRIDGE_BACKEND = "claude";
+  process.env.AGENT_BRIDGE_DEFAULT_CODEX_MODEL = "group/claude";
+  assert.strictEqual(
+    readConfig().defaultCodexModel,
+    "group/claude",
+    "non-codex backends must not inherit the global codex provider default"
+  );
+  process.env.AGENT_BRIDGE_BACKEND = "codex";
+  assert.strictEqual(
+    readConfig().defaultCodexModel,
+    "magpie/group/codex",
+    "codex backend still reads the multi-provider default"
+  );
+  delete process.env.AGENT_BRIDGE_BACKEND;
+  delete process.env.AGENT_BRIDGE_DEFAULT_CODEX_MODEL;
   process.env.AGENT_BRIDGE_MODEL_DISPLAY_PREFIX = "5yuan/";
   assert.strictEqual(
     readConfig().modelDisplayPrefix,

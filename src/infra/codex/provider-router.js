@@ -1,3 +1,4 @@
+const fs = require("fs");
 const { CodexRpcClient } = require("./rpc-client");
 const codexMessageUtils = require("./message-utils");
 
@@ -7,6 +8,14 @@ const codexMessageUtils = require("./message-utils");
 // 路由到对应进程。所有上游定义来自 codex-providers.json，不写 ~/.codex/config.toml。
 const PROVIDER_NAME_RE = /^[A-Za-z0-9_-]+$/;
 const DEFAULT_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 8000;
+// 图片生成模型出现在上游 /v1/models 里，但不是可对话/可编码的 Codex 模型。
+// 飞书模型选择器只应展示能接住 turn/start 的文本模型。
+const NON_CHAT_MODEL_RE = /(?:^|[-_/])(?:gpt-image|dall-e|stable-diffusion|flux|imagen)(?:$|[-_.\d])/i;
+// Magpie 的 `auto/<model>` / `group/auto-<model>` 是内部自动路由别名，
+// 不是 codex-providers.json 中声明的 provider。放进模型选择器会生成
+// 无法稳定归属的 `provider/model`，所以统一从目录中剔除。
+const INTERNAL_AUTO_MODEL_RE = /(?:^|\/)(?:auto\/|group\/auto-)/i;
 
 class CodexProviderRouter {
   constructor(options = {}) {
@@ -16,6 +25,8 @@ class CodexProviderRouter {
       defaultModel = "",
       logLevel = "normal",
       onTransportFailure = null,
+      fetchImpl = globalThis.fetch,
+      modelDiscoveryTimeoutMs = DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS,
       ...clientOptions
     } = options;
 
@@ -30,6 +41,11 @@ class CodexProviderRouter {
     this.defaultModel = normalizeNonEmptyString(defaultModel);
     this.logLevel = logLevel;
     this.onTransportFailure = typeof onTransportFailure === "function" ? onTransportFailure : null;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : null;
+    this.modelDiscoveryTimeoutMs = positiveNumber(
+      modelDiscoveryTimeoutMs,
+      DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS
+    );
     this.clientOptions = clientOptions;
     this.clients = new Map();
     this.listeners = new Set();
@@ -215,20 +231,46 @@ class CodexProviderRouter {
   }
 
   async listModels() {
-    const data = [];
     const defaultQualified = this.defaultModel.includes("/")
       ? this.defaultModel
       : `${this.defaultProvider}/${this.defaultModel}`;
-    for (const [provider, spec] of Object.entries(this.providers)) {
-      for (const modelId of spec.models) {
-        const qualified = `${provider}/${modelId}`;
-        data.push({
-          id: qualified,
-          model: qualified,
-          displayName: qualified,
-          isDefault: qualified === defaultQualified,
-          supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
-        });
+
+    const catalogs = await Promise.all(
+      Object.entries(this.providers).map(async ([provider, spec]) => {
+        const fallback = buildConfiguredCatalog(provider, spec.models, defaultQualified);
+        try {
+          const live = await fetchProviderCatalog({
+            fetchImpl: this.fetchImpl,
+            provider,
+            spec,
+            defaultQualified,
+            timeoutMs: this.modelDiscoveryTimeoutMs,
+          });
+          if (live.length) {
+            return live;
+          }
+          console.warn(
+            `[codex-im] model discovery returned no models for ${provider}; using configured fallback`
+          );
+        } catch (error) {
+          console.warn(
+            `[codex-im] model discovery failed for ${provider}: ${formatError(error)}; using configured fallback`
+          );
+        }
+        return fallback;
+      })
+    );
+
+    const data = [];
+    const seen = new Set();
+    for (const catalog of catalogs) {
+      for (const model of catalog) {
+        const key = normalizeNonEmptyString(model?.model || model?.id).toLowerCase();
+        if (!key || seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        data.push(model);
       }
     }
     return { result: { data }, data, models: data };
@@ -312,6 +354,170 @@ function normalizeProviders(providers) {
   return out;
 }
 
+async function fetchProviderCatalog({
+  fetchImpl,
+  provider,
+  spec,
+  defaultQualified,
+  timeoutMs,
+}) {
+  if (typeof fetchImpl !== "function") {
+    throw new Error("fetch is unavailable");
+  }
+  const baseURL = normalizeNonEmptyString(spec.baseURL || spec.base_url).replace(/\/+$/, "");
+  if (!baseURL) {
+    throw new Error("provider baseURL is empty");
+  }
+  const headers = { accept: "application/json" };
+  const apiKey = readProviderApiKey(spec);
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`;
+  }
+  const signal = typeof AbortSignal?.timeout === "function"
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+  const response = await fetchImpl(`${baseURL}/models`, { headers, signal });
+  if (!response || response.ok === false) {
+    throw new Error(`HTTP ${response?.status || "error"}`);
+  }
+  const payload = await response.json();
+  const candidates = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.models)
+      ? payload.models
+      : [];
+  return candidates
+    .map((entry) => normalizeDiscoveredModel(provider, entry, defaultQualified))
+    .filter(Boolean)
+    .filter((model) => isChatModelId(model.model));
+}
+
+function buildConfiguredCatalog(provider, models, defaultQualified) {
+  return (Array.isArray(models) ? models : [])
+    .map((modelId) => {
+      const normalized = normalizeNonEmptyString(modelId);
+      if (!normalized || isInternalAutoModelId(normalized)) {
+        return null;
+      }
+      const qualified = `${provider}/${normalized}`;
+      return {
+        id: qualified,
+        model: qualified,
+        displayName: qualified,
+        isDefault: qualified === defaultQualified,
+        supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
+      };
+    })
+    .filter(Boolean)
+    .filter((model) => isChatModelId(model.model));
+}
+
+function normalizeDiscoveredModel(provider, entry, defaultQualified) {
+  const modelId = normalizeNonEmptyString(entry?.id || entry?.model);
+  if (!modelId) {
+    return null;
+  }
+  if (isInternalAutoModelId(modelId)) {
+    return null;
+  }
+  // Magpie publishes both routing groups (`group/...`) and upstream-qualified
+  // routes (`5yuan/...`, `5yuan-claude/...`, `deepseek/...`). Routing groups
+  // belong to Magpie and need its prefix; upstream-qualified routes are
+  // routable only as-is. Prefixing those again produces `magpie/5yuan/...`,
+  // which Magpie 404s. Other providers publish bare ids and still need their
+  // own qualification.
+  const qualified = shouldKeepPublishedQualifier(provider, modelId)
+    ? modelId
+    : `${provider}/${modelId}`;
+  return {
+    id: qualified,
+    model: qualified,
+    displayName: normalizeNonEmptyString(entry?.display_name || entry?.displayName) || qualified,
+    isDefault: qualified === defaultQualified,
+    supportedReasoningEfforts: extractReasoningEfforts(entry),
+    defaultReasoningEffort: normalizeNonEmptyString(
+      entry?.default_reasoning_effort
+      || entry?.default_reasoning_level
+      || entry?.reasoning_effort
+    ),
+    contextWindow: positiveNumber(
+      entry?.context_window ?? entry?.contextWindow ?? entry?.context_length,
+      0
+    ),
+  };
+}
+
+function shouldKeepPublishedQualifier(provider, modelId) {
+  if (provider !== "magpie") {
+    return false;
+  }
+  const slash = modelId.indexOf("/");
+  if (slash <= 0 || slash >= modelId.length - 1) {
+    return false;
+  }
+  return !modelId.startsWith("group/");
+}
+
+function isChatModelId(modelId) {
+  const normalized = normalizeNonEmptyString(modelId);
+  if (!normalized) {
+    return false;
+  }
+  if (isInternalAutoModelId(normalized)) {
+    return false;
+  }
+  const bare = normalized.split("/").pop() || normalized;
+  return !NON_CHAT_MODEL_RE.test(bare);
+}
+
+function isInternalAutoModelId(modelId) {
+  return INTERNAL_AUTO_MODEL_RE.test(normalizeNonEmptyString(modelId));
+}
+
+function extractReasoningEfforts(entry) {
+  const raw = entry?.supportedReasoningEfforts
+    ?? entry?.supported_reasoning_efforts
+    ?? entry?.reasoning_levels
+    ?? entry?.supported_reasoning_levels;
+  if (!Array.isArray(raw)) {
+    return [...DEFAULT_REASONING_EFFORTS];
+  }
+  const efforts = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const effort = normalizeNonEmptyString(
+      typeof item === "string"
+        ? item
+        : item?.effort || item?.value || item?.reasoningEffort || item?.reasoning_effort
+    );
+    const key = effort.toLowerCase();
+    if (!effort || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    efforts.push(effort);
+  }
+  return efforts;
+}
+
+function readProviderApiKey(spec) {
+  const apiKeyFile = normalizeNonEmptyString(spec?.apiKeyFile || spec?.api_key_file);
+  if (apiKeyFile) {
+    try {
+      return fs.readFileSync(apiKeyFile, "utf8").trim();
+    } catch {
+      return "";
+    }
+  }
+  const apiKeyEnv = normalizeNonEmptyString(spec?.apiKeyEnv || spec?.api_key_env);
+  return apiKeyEnv ? normalizeNonEmptyString(process.env[apiKeyEnv]) : "";
+}
+
+function positiveNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function extractMessageThreadId(message) {
   const params = message && typeof message === "object" ? message.params : null;
   if (!params || typeof params !== "object") {
@@ -344,5 +550,7 @@ module.exports = {
   CodexProviderRouter,
   createCodexClient,
   buildProviderSpawnArgs,
+  fetchProviderCatalog,
+  isChatModelId,
   normalizeProviders,
 };

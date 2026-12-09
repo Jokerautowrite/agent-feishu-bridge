@@ -76,10 +76,58 @@ async function main() {
   await router.connect();
   const catalog = await router.listModels();
   const ids = catalog.result.data.map((item) => item.id);
-  const expected = Object.entries(cfg.providers)
-    .reduce((sum, [, spec]) => sum + spec.models.length, 0);
-  assert.equal(ids.length, expected, `catalog should have ${expected} entries`);
-  assert.ok(ids.includes("deepseek/deepseek-chat") || ids.includes("deepseek/deepseek-flash"));
+  const providerNames = new Set(Object.keys(cfg.providers));
+  // Magpie also publishes valid upstream-qualified routes (for example
+  // `5yuan-claude/...`) that are passed through under the Magpie provider.
+  // They do not need to be bridge-level providers, but must be declared by
+  // Magpie itself.
+  const magpieRoutePrefixes = new Set(
+    (cfg.providers.magpie?.models || [])
+      .map((model) => String(model).split("/")[0])
+      .filter(Boolean)
+  );
+  assert.ok(ids.length > 0, "catalog should contain live provider models");
+  assert.equal(new Set(ids).size, ids.length, "catalog ids should be unique");
+  for (const id of ids) {
+    const provider = id.split("/")[0];
+    assert.ok(
+      providerNames.has(provider) || magpieRoutePrefixes.has(provider),
+      `catalog id has unknown or undeclared provider: ${id}`
+    );
+  }
+  assert.ok(ids.includes("deepseek/deepseek-flash"));
+  assert.equal(
+    ids.some((id) => id.startsWith("magpie/5yuan/")
+      || id.startsWith("magpie/5yuan-claude/")
+      || id.startsWith("magpie/5yuan-gemini/")
+      || id.startsWith("magpie/deepseek/")),
+    false,
+    "Magpie provider-qualified ids must not be prefixed a second time"
+  );
+  assert.equal(
+    ids.some((id) => /(?:^|\/)gpt-image(?:$|[-_.])/.test(id)),
+    false,
+    "image generation models must not appear in the chat model catalog"
+  );
+  assert.equal(
+    ids.some((id) => /^magpie\/group\/role-(coder|brain|reviewer|free|vision)$/.test(id)),
+    false,
+    "catalog must not expose retired Magpie role models"
+  );
+  assert.equal(
+    ids.some((id) => /(?:^|\/)(?:group\/)?auto[-/]/.test(id)),
+    false,
+    "catalog must not expose Magpie internal auto-routing aliases"
+  );
+  console.log("[router] live catalog checks passed");
+
+  // Keep catalog correctness independent from third-party chat availability.
+  // External models can be temporarily unavailable; that must not mask a
+  // catalog regression or make this fixture flaky.
+  if (process.env.CODEX_PROVIDER_ROUTER_SKIP_LIVE_TURN === "1") {
+    console.log("Codex provider router live fixtures ok (catalog only)");
+    process.exit(0);
+  }
 
   const cases = [
     { model: "deepseek/deepseek-flash", label: "deepseek" },

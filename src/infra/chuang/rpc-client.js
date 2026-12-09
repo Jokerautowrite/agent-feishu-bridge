@@ -1,5 +1,7 @@
 const net = require("net");
 const os = require("os");
+const fs = require("fs");
+const path = require("path");
 const { normalizeLogLevel, shouldLogCodexTraffic } = require("../../shared/log-level");
 
 const IS_WINDOWS = os.platform() === "win32";
@@ -368,7 +370,12 @@ class CodexRpcClient {
   }
 
   async listModels() {
-    return this.sendRequestProtected("model/list", {});
+    const response = await this.sendRequestProtected("model/list", {});
+    const normalized = normalizeModelListResponse(response);
+    const configuredModels = readChuangConfiguredModelList(this.env);
+    return configuredModels.length
+      ? filterModelListByConfiguredNames(normalized, configuredModels, this.env)
+      : normalized;
   }
 
   async sendRequest(method, params, options = {}) {
@@ -584,6 +591,155 @@ function summarizeCodexMessage(message) {
 function logCodexParseFailure(rawMessage) {
   const sample = String(rawMessage || "").slice(0, 300);
   console.warn(`[codex-im] codex<= [parse_failed] raw=${JSON.stringify(sample)}`);
+}
+
+function normalizeModelListResponse(response) {
+  const data = Array.isArray(response?.result?.data)
+    ? response.result.data
+    : Array.isArray(response?.data)
+      ? response.data
+      : [];
+  const models = [];
+  const seen = new Set();
+  for (const item of data) {
+    const raw = normalizeNonEmptyString(item?.model || item?.id);
+    if (!raw) continue;
+    if (isNonChatModel(raw)) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    models.push({
+      ...item,
+      id: raw,
+      model: raw,
+      displayName: normalizeNonEmptyString(item?.displayName) || raw,
+    });
+  }
+  if (models.length && !models.some((item) => item.isDefault)) {
+    models[0].isDefault = true;
+  }
+  return { ...response, result: { ...(response?.result || {}), data: models }, data: models, models };
+}
+
+function filterModelListByConfiguredNames(response, configuredModels, env = process.env) {
+  const all = Array.isArray(response?.result?.data) ? response.result.data : [];
+  const defaultModel = all.find((item) => item?.isDefault) || all[0] || null;
+  const allowed = defaultModel ? [{ ...defaultModel, isDefault: true }] : [];
+  const seen = new Set();
+  if (defaultModel) {
+    seen.add(String(defaultModel.id || defaultModel.model).toLowerCase());
+  }
+  for (const configured of configuredModels) {
+    const matches = orderConfiguredModelMatches(
+      all.filter((item) => modelMatchesConfiguredName(item, configured)),
+      configured,
+      env
+    );
+    if (!matches.length) continue;
+    const match = matches[0];
+    const key = match.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    allowed.push({ ...match, isDefault: false });
+  }
+  if (!allowed.length) return response;
+  return {
+    ...response,
+    result: { ...(response?.result || {}), data: allowed },
+    data: allowed,
+    models: allowed,
+  };
+}
+
+function modelMatchesConfiguredName(item, configured) {
+  const requested = String(configured || "").trim().toLowerCase();
+  const model = normalizeNonEmptyString(item?.model || item?.id).toLowerCase();
+  if (!requested || !model) return false;
+  return model === requested || model.split("/").pop() === requested;
+}
+
+/**
+ * model_list 是裸模型名，后端目录可能同时有 5yuan/deepseek-v4-pro 与
+ * deepseek/deepseek-v4-pro。按 providers.json 的声明顺序选规范 provider；
+ * 若配置了同名 provider 前缀，则精确命中。绝不按字母序猜。
+ */
+function orderConfiguredModelMatches(matches, configured, env = process.env) {
+  if (!matches.length) return matches;
+  const requested = String(configured || "").trim();
+  const exact = matches.filter((item) => String(item?.model || item?.id || "").toLowerCase() === requested.toLowerCase());
+  if (exact.length) return exact;
+  const providerNames = readChuangProviderOrder(env);
+  const rank = new Map(providerNames.map((name, index) => [name.toLowerCase(), index]));
+  return [...matches].sort((a, b) => {
+    const aId = String(a?.id || a?.model || "");
+    const bId = String(b?.id || b?.model || "");
+    const aProvider = chuangProviderKeyForModelId(aId);
+    const bProvider = chuangProviderKeyForModelId(bId);
+    const providerDiff = (rank.get(aProvider) ?? Number.MAX_SAFE_INTEGER)
+      - (rank.get(bProvider) ?? Number.MAX_SAFE_INTEGER);
+    if (providerDiff) return providerDiff;
+    // 同一渠道同时发布 `5yuan/...` 与 `magpie/5yuan/...` 时，直连规范 ID 优先。
+    return Number(isDirectProviderModelId(bId, bProvider))
+      - Number(isDirectProviderModelId(aId, aProvider));
+  });
+}
+
+// app-server 会把 Magpie 聚合目录发布成 magpie/5yuan/... 和
+// magpie/deepseek/...；真正的上游名在第二段，不能拿固定的 magpie 排序。
+function chuangProviderKeyForModelId(modelId) {
+  const parts = String(modelId || "").toLowerCase().split("/").filter(Boolean);
+  return parts[0] === "magpie" && parts[1] ? parts[1] : (parts[0] || "");
+}
+
+function isDirectProviderModelId(modelId, providerKey) {
+  const first = String(modelId || "").split("/")[0].toLowerCase();
+  return Boolean(first) && first === String(providerKey || "").toLowerCase();
+}
+
+function readChuangProviderOrder(env = process.env) {
+  const registryPath = normalizeNonEmptyString(env.CHUANG_PROVIDERS_FILE)
+    || "/etc/chuang-agent/providers.json";
+  try {
+    const raw = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    return (Array.isArray(raw?.upstreams) ? raw.upstreams : [])
+      .map((item) => normalizeNonEmptyString(item?.name))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function readChuangConfiguredModelList(env = process.env) {
+  const configPath = normalizeNonEmptyString(env.CHUANG_AGENT_CONFIG)
+    || path.join(
+      normalizeNonEmptyString(env.CHUANG_AGENT_WORKSPACE_ROOT) || "/data/chuang-agent",
+      "config.toml"
+    );
+  let text;
+  try {
+    text = fs.readFileSync(configPath, "utf8");
+  } catch {
+    return [];
+  }
+  let inMetadata = false;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (/^\[.*\]$/.test(line)) {
+      inMetadata = line === "[metadata]";
+      continue;
+    }
+    if (!inMetadata) continue;
+    const match = line.match(/^model_list\s*=\s*["'](.*)["']\s*$/);
+    if (!match) continue;
+    return match[1].split(",").map((item) => item.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function isNonChatModel(model) {
+  const bare = String(model || "").split("/").pop().toLowerCase();
+  return /^(?:gpt-image|dall-e|stable-diffusion|flux|imagen)(?:$|[-_.\d])/.test(bare);
 }
 
 function resolveDefaultCodexCommand(env = process.env) {

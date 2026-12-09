@@ -6,7 +6,7 @@ own model credentials or become a model gateway.
 Each backend adapter must preserve the user's existing setup:
 
 - Read the model catalog from the backend CLI, RPC service, or the provider
-  configuration already selected by the user, such as cc-switch.
+  configuration already selected by the user, such as Magpie.
 - Pass the selected model identifier back to the backend unchanged.
 - Let the backend resolve providers, URLs, keys, and routing.
 - Never copy credentials into Feishu card state, bridge sessions, or logs.
@@ -31,41 +31,30 @@ An adapter may add a provider-specific display alias when the CLI and the
 provider use different identifiers, but the conversion must stay inside that
 adapter and be lossless.
 
-Claude reads the model catalog from cc-switch, but the Feishu-facing identifiers
-use the same `<channel>/<model>` format as Chuang. cc-switch's internal ids look
-like this:
+Claude reads its selectable catalog from Magpie at
+`http://127.0.0.1:3425/v1/models?limit=1000` (override with
+`CLAUDE_BRIDGE_MAGPIE_URL`). Magpie publishes models for every agent, so the
+bridge intersects that live catalog with Claude Code's own `availableModels`
+list in `~/.claude/settings.json` (override with `CLAUDE_SETTINGS_FILE`):
 
-```
-ccs-claude-5yuantoken--deepseek-flash
-ccs-claude-deepseek--deepseek-flash[1M]
-```
+- `group/claude` is always retained as the configured default; it is passed to
+  `claude --model` unchanged,
+- internal `auto/*` and `group/auto-*` routing aliases are always excluded,
+- other agents' routing groups are excluded unless Claude explicitly allows
+  them,
+- Magpie model ids (`group/claude`, `5yuan/deepseek-v4.1-flash`, and so on) are
+  passed to `claude --model` unchanged,
+- context windows come from Magpie's catalog metadata.
 
-The `ccs-claude-<key>--` prefix is the channel routing identity: cc-switch
-decodes it, picks the provider, supplies URL and credentials, and strips the
-`[1M]` marker before forwarding upstream. The bridge must not invent or drop it
-when calling the CLI.
+CC Switch is retired. The bridge does not map ids into `ccs-claude-*`, does not
+validate against a CC Switch catalog, and does not use its former port.
 
-The adapter therefore does a lossless two-way mapping inside
-`src/infra/claude/rpc-client.js`:
-
-| Feishu / session value | CLI value |
-|---|---|
-| `5yuan/deepseek-v4.1-flash` | `ccs-claude-5yuantoken--deepseek-v4.1-flash` |
-| `deepseek/deepseek-flash` | `ccs-claude-deepseek--deepseek-flash[1M]` |
-
-- reads the catalog from `http://127.0.0.1:15721/v1/models?limit=1000`
-  (`anthropic-version: 2023-06-01`, `x-api-key: PROXY_MANAGED`),
-- publishes `<channel>/<model>` ids (`CLAUDE_BRIDGE_CHANNEL_ALIASES` maps the
-  cc-switch key `5yuantoken` to the short Chuang name `5yuan`),
-- maps the selected display id back to the exact cc-switch id, including the
-  `[1M]` marker, right before `claude --model`,
-- inherits the bridge environment (`ANTHROPIC_BASE_URL` points at cc-switch,
-  credentials are managed by it),
-- rejects an ambiguous bare model name that exists in more than one channel
-  instead of guessing.
-
-It does not read the cc-switch database, does not call any provider's upstream
-`/models`, and holds no provider keys of its own.
+Chuang's app-server `model/list` may discover every provider in its registry.
+The bridge narrows that live catalog to Chuang's own
+`[metadata].model_list` in `/data/chuang-agent/config.toml` (override with
+`CHUANG_AGENT_CONFIG`), while keeping the backend's current default model as
+the first, selected entry. Bare names that exist in multiple providers are
+resolved in `providers.json` declaration order; the bridge does not guess.
 
 Codex can present its app-server catalog with one display prefix from
 `AGENT_BRIDGE_MODEL_DISPLAY_PREFIX`. The selected `<prefix>/<model>` identifier

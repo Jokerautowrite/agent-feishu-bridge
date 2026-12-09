@@ -845,6 +845,7 @@ module.exports = {
   showStatusPanel,
   showThreadPicker,
   loadAvailableModels,
+  reconcileWorkspaceModelSelections,
   switchWorkspaceByPath,
   validateDefaultCodexParamsConfig,
 };
@@ -939,6 +940,80 @@ function validateDefaultCodexParamsConfig(runtime, modelsInput) {
   }
 
   return result;
+}
+
+/**
+ * 用刚拉到的目录给所有已绑定工作区里存着的死模型换新。
+ *
+ * Magpie 是模型真源，模型中心改了 id 之后，会话里存的旧 id（比如退役的
+ * `magpie/group/codex`、`group/role-claude`）如果继续原样发出去，下一轮就会
+ * 404。这里在每次目录刷新后统一对一遍：能按裸名/别名匹配的就换成新 id，
+ * 匹配不到就退回后端默认模型，保证“magpie 改了模型，桥自己跟上”。
+ */
+function reconcileWorkspaceModelSelections(runtime, modelsInput) {
+  const models = Array.isArray(modelsInput) ? modelsInput : [];
+  if (!models.length) {
+    return { updated: 0, bindings: 0 };
+  }
+  const store = runtime.sessionStore;
+  if (typeof store?.listBindings !== "function") {
+    return { updated: 0, bindings: 0 };
+  }
+  const defaults = validateDefaultCodexParamsConfig(runtime, models);
+  const backendDefault = defaults.model
+    || models.find((item) => item?.isDefault)?.model
+    || models[0]?.model
+    || "";
+  let updated = 0;
+  let bindings = 0;
+  for (const binding of store.listBindings()) {
+    const paramsMap = binding?.codexParamsByWorkspaceRoot;
+    if (!paramsMap || typeof paramsMap !== "object") {
+      continue;
+    }
+    let touchedBinding = false;
+    for (const workspaceRoot of Object.keys(paramsMap)) {
+      const current = store.getCodexParamsForWorkspace(binding.bindingKey, workspaceRoot);
+      if (!current.model) {
+        continue;
+      }
+      const resolvedModel = resolveRequestedModel(models, current.model);
+      const modelEntry = resolvedModel
+        ? models.find((item) => item.model === resolvedModel || item.id === resolvedModel)
+        : null;
+      if (!resolvedModel) {
+        if (!backendDefault) {
+          continue; // 目录和默认都不可用时保持原值，避免反而清空用户选择
+        }
+        store.setCodexParamsForWorkspace(binding.bindingKey, workspaceRoot, {
+          model: backendDefault,
+          effort: resolveRequestedEffort(
+            models.find((item) => item.model === backendDefault || item.id === backendDefault),
+            current.effort
+          ),
+        });
+        updated += 1;
+        touchedBinding = true;
+        continue;
+      }
+      const effortStillValid = !current.effort
+        || resolveRequestedEffort(modelEntry, current.effort);
+      if (resolvedModel !== current.model || !effortStillValid) {
+        // 规范化 id（如 `magpie/group/claude` → `group/claude`），并清掉新模型
+        // 不再支持的推理强度
+        store.setCodexParamsForWorkspace(binding.bindingKey, workspaceRoot, {
+          model: resolvedModel,
+          effort: effortStillValid ? current.effort : "",
+        });
+        updated += 1;
+        touchedBinding = true;
+      }
+    }
+    if (touchedBinding) {
+      bindings += 1;
+    }
+  }
+  return { updated, bindings };
 }
 
 async function resolveCodexSettingWorkspaceContext(runtime, normalized) {
@@ -1042,6 +1117,19 @@ async function refreshAvailableModelCatalog(runtime, { forceRefresh, cached }) {
       };
     }
     const saved = runtime.sessionStore.setAvailableModelCatalog(models);
+    // Magpie 改了模型后，会话里留着的旧模型 id 要当场换成新目录里的，否则
+    // 下一次发消息就会因为“模型不在目录里”被后端拒掉。
+    try {
+      const reconciled = reconcileWorkspaceModelSelections(runtime, models);
+      if (reconciled.updated) {
+        console.log(
+          `[codex-im] reconciled ${reconciled.updated} workspace model selection(s) `
+          + `across ${reconciled.bindings} binding(s) against the refreshed catalog`
+        );
+      }
+    } catch (error) {
+      console.warn(`[codex-im] workspace model reconciliation failed: ${error.message}`);
+    }
     return {
       models,
       error: "",

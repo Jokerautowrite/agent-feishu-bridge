@@ -13,7 +13,7 @@ const BACKENDS = Object.freeze({
   claude: {
     modulePath: "./claude/rpc-client",
     exportName: "ClaudeRpcClient",
-    modelCatalogSource: "cc-switch",
+    modelCatalogSource: "magpie",
   },
   chuang: {
     modulePath: "./chuang/rpc-client",

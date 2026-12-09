@@ -55,7 +55,10 @@ function readCodexProvidersConfig() {
 
 function readConfig() {
   const mode = process.argv[2] || "";
-  const providerConfig = readCodexProvidersConfig();
+  const backend = (readEnv("AGENT_BRIDGE_BACKEND") || "codex").toLowerCase();
+  const providerConfig = backend === "codex"
+    ? readCodexProvidersConfig()
+    : { providers: null, default: "", defaultModel: "", file: "" };
 
   return {
     mode,

@@ -1,6 +1,7 @@
 const { filterThreadsByWorkspaceRoot, isWorkspaceAllowed } = require("../../shared/workspace-paths");
 const { extractSwitchThreadId } = require("../../shared/command-parsing");
 const codexMessageUtils = require("../../infra/codex/message-utils");
+const { loadAvailableModels } = require("../workspace/workspace-service");
 
 const THREAD_SOURCE_KINDS = new Set([
   "app",
@@ -222,6 +223,14 @@ async function handleNewCommand(runtime, normalized) {
       text: "当前会话还未绑定项目。先发送 `/bind /绝对路径`。",
     });
     return;
+  }
+
+  // 每次新建会话强制拉一次最新模型目录：模型中心（Magpie）刚改过模型或
+  // 路由组时，新线程应立刻可见新列表，而不是等缓存 TTL 过期。
+  try {
+    await loadAvailableModels(runtime, { forceRefresh: true });
+  } catch (error) {
+    console.warn(`[codex-im] new command model catalog refresh failed: ${error.message}`);
   }
 
   try {

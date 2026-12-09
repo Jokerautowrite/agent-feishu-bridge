@@ -27,7 +27,7 @@ assert.deepStrictEqual(getBackendCapabilities("chuang"), {
   opencodexModelFallback: false,
 });
 assert.deepStrictEqual(getBackendCapabilities("claude"), {
-  modelCatalogSource: "cc-switch",
+  modelCatalogSource: "magpie",
   opencodexModelFallback: false,
 });
 assert.throws(() => getBackendCapabilities("unknown"), /Unsupported agent backend/);

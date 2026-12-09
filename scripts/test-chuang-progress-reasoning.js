@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { handleCodexMessage } = require("../src/app/codex-event-service");
 const {
   buildCardKitFinalCard,
   flushAssistantReplyCardNow,
   upsertAssistantReplyCard,
 } = require("../src/presentation/card/card-service");
+const { CodexRpcClient: ChuangRpcClient } = require("../src/infra/chuang/rpc-client");
 
 function createRuntime({ chatType = "p2p", reasoningMode } = {}) {
   const runtime = {
@@ -191,10 +195,73 @@ async function testReasoningTextDeltasAndChuangTextRefreshActualCards() {
   }
 }
 
+async function testChuangModelListUsesConfiguredModelList() {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-chuang-models-"));
+  const configPath = path.join(fixture, "config.toml");
+  fs.writeFileSync(configPath, [
+    "model = \"group/role-coder\"",
+    "",
+    "[metadata]",
+    "model_list = \"deepseek-flash,deepseek-v4-pro,gpt-6.2-sol\"",
+    "",
+  ].join("\n"));
+  const providersPath = path.join(fixture, "providers.json");
+  fs.writeFileSync(providersPath, JSON.stringify({
+    upstreams: [{ name: "magpie" }, { name: "5yuan" }, { name: "deepseek" }],
+  }));
+  const client = Object.create(ChuangRpcClient.prototype);
+  client.env = {
+    CHUANG_AGENT_CONFIG: configPath,
+    CHUANG_PROVIDERS_FILE: providersPath,
+  };
+  client.sendRequestProtected = async () => ({
+    result: {
+      data: [
+        { id: "5yuan/gpt-image-2.6", model: "5yuan/gpt-image-2.6", isDefault: false },
+        { id: "deepseek/deepseek-v4-pro", model: "deepseek/deepseek-v4-pro", isDefault: false },
+        { id: "deepseek/deepseek-flash", model: "deepseek/deepseek-flash", isDefault: false },
+        { id: "magpie/deepseek/deepseek-flash", model: "magpie/deepseek/deepseek-flash", isDefault: false },
+        { id: "magpie/deepseek/deepseek-v4-pro", model: "magpie/deepseek/deepseek-v4-pro", isDefault: false },
+        { id: "magpie/5yuan/deepseek-flash", model: "magpie/5yuan/deepseek-flash", isDefault: false },
+        { id: "magpie/5yuan/deepseek-v4-pro", model: "magpie/5yuan/deepseek-v4-pro", isDefault: false },
+        { id: "5yuan/deepseek-v4-pro", model: "5yuan/deepseek-v4-pro", isDefault: false },
+        { id: "5yuan/deepseek-flash", model: "5yuan/deepseek-flash", isDefault: false },
+        { id: "5yuan/gpt-6.2-sol", model: "5yuan/gpt-6.2-sol", isDefault: false },
+        { id: "magpie/group/role-coder", model: "magpie/group/role-coder", isDefault: true },
+        { id: "magpie/group/codex", model: "magpie/group/codex", isDefault: false },
+      ],
+    },
+  });
+  const result = await client.listModels();
+  assert.deepStrictEqual(
+    result.result.data.map((item) => item.id),
+    [
+      "magpie/group/role-coder",
+      "5yuan/deepseek-flash",
+      "5yuan/deepseek-v4-pro",
+      "5yuan/gpt-6.2-sol",
+    ],
+    "Chuang bridge must keep its live default and expose only configured model_list entries"
+  );
+  assert.equal(
+    result.result.data.some((item) => item.id.endsWith("/deepseek/deepseek-v4-pro")
+      || item.id.endsWith("/deepseek/deepseek-flash")),
+    false,
+    "ambiguous bare names must resolve by providers.json order"
+  );
+  assert.equal(result.result.data.some((item) => item.id === "5yuan/gpt-image-2.6"), false);
+  assert.deepStrictEqual(
+    result.result.data.filter((item) => item.isDefault).map((item) => item.id),
+    ["magpie/group/role-coder"],
+    "the backend's live default must remain the single selected entry"
+  );
+}
+
 (async () => {
   testPrivateChuangProgressAppearsInReasoningPanel();
   testGroupChuangReasoningFollowsConfiguredMode();
   await testReasoningTextDeltasAndChuangTextRefreshActualCards();
+  await testChuangModelListUsesConfiguredModelList();
   console.log("Chuang progress reasoning fixtures ok");
 })().catch((error) => {
   console.error(error);

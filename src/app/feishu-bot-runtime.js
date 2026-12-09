@@ -332,9 +332,8 @@ class FeishuBotRuntime {
   async refreshAvailableModelCatalogAtStartup() {
     const cachedCatalog = this.sessionStore.getAvailableModelCatalog();
     let models = [];
-    // 优先从后端 CLI 拉模型目录（CLI 已由 opencodex 注入全部模型，
-    // 链路: bridge -> CLI -> opencodex -> sub2/xai）。失败时回退到 opencodex
-    // /v1/models 直拉，再失败用缓存目录。
+    // CodexProviderRouter 直接聚合各 provider 的 /v1/models；失败时再回退
+    // opencodex 的 /v1/models，最后使用本地缓存。
     let cliError = null;
     try {
       const response = await Promise.race([
@@ -346,7 +345,7 @@ class FeishuBotRuntime {
       ]);
       models = extractModelCatalogFromListResponse(response);
       if (models.length) {
-        console.log(`[codex-im] model catalog refreshed from backend CLI: ${models.length} entries`);
+        console.log(`[codex-im] model catalog refreshed from provider catalogs: ${models.length} entries`);
       }
     } catch (error) {
       cliError = error;
@@ -392,23 +391,43 @@ class FeishuBotRuntime {
     this.sessionStore.setAvailableModelCatalog(models);
     const validatedDefaults = workspaceRuntime.validateDefaultCodexParamsConfig(this, models);
     if (!validatedDefaults.model) {
-      // 不再因 catalog 与默认模型短暂分叉而拒绝启动：这曾让桥连崩 9 次
-      // （backend 还在跑旧 config 时，model/list 里没有新默认模型）。
-      // 现在只告警并继续，配置项保持原值，等 daemon 重启后自动对齐。
+      // 配置里的默认模型在 Magpie 新目录里不存在（改名/换路由组）。不拒绝启动
+      // （这曾让桥连崩 9 次），而是当场采用目录里的后端默认模型，保证本进程内
+      // 新绑定的工作区不会拿着一个必然 404 的模型 id 去发消息。
       const catalogFallback = models.find((item) => item?.isDefault)?.model
         || models[0]?.model
         || "";
       console.warn(
         `[codex-im] AGENT_BRIDGE_DEFAULT_CODEX_MODEL "${this.config.defaultCodexModel}" `
         + `not found in backend catalog (${models.length} entries)`
-        + (catalogFallback ? `; backend default is "${catalogFallback}"` : "")
-        + "; keeping configured default and continuing (restart the backend if this persists)"
+        + (catalogFallback ? `; adopting "${catalogFallback}" for this process` : "")
       );
+      if (catalogFallback) {
+        this.config.defaultCodexModel = catalogFallback;
+        if (typeof this.codex?.defaultModel === "string") {
+          this.codex.defaultModel = catalogFallback;
+        } else if (typeof this.codex?.model === "string") {
+          this.codex.model = catalogFallback;
+        }
+      }
     } else if (!validatedDefaults.effort) {
       console.warn(
         `[codex-im] AGENT_BRIDGE_DEFAULT_CODEX_EFFORT "${this.config.defaultCodexEffort}" `
         + `is not supported by "${validatedDefaults.model}"; backend will use its own default`
       );
+    }
+    // 启动即对齐：Magpie 是模型真源，流里改过模型/路由组后，会话里存的旧 id
+    // 要在这一刻统一换掉，而不是等用户发消息撞 404 再手动 /model。
+    try {
+      const reconciled = workspaceRuntime.reconcileWorkspaceModelSelections(this, models);
+      if (reconciled.updated) {
+        console.log(
+          `[codex-im] startup reconciled ${reconciled.updated} workspace model selection(s) `
+          + `across ${reconciled.bindings} binding(s)`
+        );
+      }
+    } catch (error) {
+      console.warn(`[codex-im] startup workspace model reconciliation failed: ${error.message}`);
     }
     console.log(`[codex-im] model catalog refreshed at startup: ${models.length} entries`);
   }

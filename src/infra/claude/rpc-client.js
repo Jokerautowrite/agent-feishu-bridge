@@ -23,39 +23,111 @@ const fs = require("fs");
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const DEFAULT_CWD = process.env.CLAUDE_BRIDGE_CWD || os.homedir();
 const SUPPORTED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-// 模型目录的真源是「cc-switch 本地路由服务的 /v1/models」。
-// cc-switch 是渠道的唯一管理者：聚合模式（Stack）下它把每家渠道的模型以
-// `ccs-claude-<渠道key>--<模型>` 发布出来，请求带这个 id 回来时由它自己解码并转发。
-// 桥只做两件事：读这个列表、把选中的 id 原样交给 `claude --model`。不解释前缀、
-// 不读它的数据库、不自己拼渠道名、不碰任何上游 key。
-const CC_SWITCH_PROXY_BASE_URL = String(
-  process.env.CLAUDE_BRIDGE_CC_SWITCH_URL || "http://127.0.0.1:15721"
+// Claude 的模型目录由 Magpie 提供。CC Switch 已退役，不再作为地址来源。
+const MAGPIE_BASE_URL = String(
+  process.env.CLAUDE_BRIDGE_MAGPIE_URL
+  || process.env.ANTHROPIC_BASE_URL
+  || "http://127.0.0.1:3425"
 ).replace(/\/+$/, "");
+const CLAUDE_SETTINGS_FILE = process.env.CLAUDE_SETTINGS_FILE
+  || path.join(os.homedir(), ".claude", "settings.json");
 const MODEL_CATALOG_TTL_MS = Number(process.env.CLAUDE_BRIDGE_MODEL_CATALOG_TTL_MS || 300000);
 // 启动时会走一次模型目录刷新，超时要留足余量（外层 15s 就判失败）
 const UPSTREAM_MODELS_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_MODELS_TIMEOUT_MS || 6000);
-// 拉 cc-switch 失败时的兜底：Claude Code 的档位名。它们不带渠道前缀，会走
-// cc-switch 的默认路由（默认渠道），所以永远是可用的，只是选择不到其他渠道。
+// Magpie 不可用时的兜底：只保留当前桥默认模型，避免把已退役的 CC Switch
+// 渠道 id 或 Claude 内置档位误塞进选择器。
 const STATIC_MODEL_CATALOG = [
-  { id: "claude-fable-5", displayName: "DeepSeek Flash (Fable档)" },
-  { id: "claude-opus-4-8", displayName: "Opus 4.8" },
-  { id: "claude-sonnet-5", displayName: "Sonnet 5" },
-  { id: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5" },
+  { id: "group/claude", displayName: "小创 · Claude" },
 ];
+// Magpie 的 auto/* 与 group/auto-* 是内部自动路由别名，不属于任何 Agent
+// 的可选模型目录。Claude 选择器必须永远剔除它们。
+const INTERNAL_AUTO_MODEL_RE = /(?:^|\/)(?:auto\/|group\/auto-)/i;
 
 /**
- * 拉 cc-switch 本地路由服务的模型目录（Anthropic 形状）。
- * 这是 cc-switch 在「路由 / 聚合」模式下发布给客户端的模型列表：默认渠道的模型是
- * 不带前缀的别名，其余渠道的是 `ccs-claude-<key>--<model>`。id 一律原样保留。
+ * 兼容读取 Claude Code 自己的 modelPicker。Magpie 是主目录源；这里仅用于
+ * 读取窗口等附加信息，不再把 `ccs-claude-*` 当作路由身份。
  */
-async function fetchCcSwitchModels(baseUrl = CC_SWITCH_PROXY_BASE_URL) {
-  const url = `${String(baseUrl).replace(/\/+$/, "")}/v1/models?limit=1000`;
+function readClaudeSettingsModels(file = CLAUDE_SETTINGS_FILE) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return [];
+  }
+  const options = Array.isArray(raw?.modelPicker?.options) ? raw.modelPicker.options : [];
+  const models = [];
+  const seen = new Set();
+  for (const item of options) {
+    const id = String(typeof item === "string" ? item : item?.model || "").trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const description = String(item?.description || "").trim();
+    const explicitCtx = Number(item?.context_window || item?.context_length || item?.contextWindow || 0);
+    models.push({
+      id,
+      displayName: String(item?.label || item?.displayName || "").trim(),
+      description,
+      contextWindow: explicitCtx > 0 ? explicitCtx : windowFromDescription(description),
+    });
+  }
+  return models;
+}
+
+/**
+ * Claude Code 自己声明的可选模型白名单。Magpie 是目录源，但 Magpie 同时
+ * 为所有 Agent 发布路由组；Claude 只能展示自己 availableModels 中声明的项。
+ */
+function readClaudeAllowedModels(file = CLAUDE_SETTINGS_FILE) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return [];
+  }
+  const options = Array.isArray(raw?.availableModels) ? raw.availableModels : [];
+  const models = [];
+  const seen = new Set();
+  for (const item of options) {
+    const id = String(typeof item === "string" ? item : item?.model || item?.id || "").trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    models.push(id);
+  }
+  return models;
+}
+
+function claudeModelMatchesAllowed(item, allowedModels, configuredModel) {
+  const id = String(item?.id || "").trim();
+  if (!id || INTERNAL_AUTO_MODEL_RE.test(id)) return false;
+  const lower = id.toLowerCase();
+  if (configuredModel && lower === configuredModel.toLowerCase()) return true;
+  const allowed = new Set(
+    (Array.isArray(allowedModels) ? allowedModels : [])
+      .map((model) => String(model || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (!allowed.size) return false;
+  const bare = id.split("/").pop().toLowerCase();
+  return allowed.has(lower) || allowed.has(bare);
+}
+
+/** Magpie 的 Anthropic 形状 /v1/models 地址。 */
+function modelsEndpoint(baseUrl) {
+  const base = String(baseUrl || "").replace(/\/+$/, "");
+  return base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+}
+
+async function fetchMagpieModels(baseUrl = MAGPIE_BASE_URL) {
+  const url = `${modelsEndpoint(baseUrl)}?limit=1000`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), UPSTREAM_MODELS_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
-      // cc-switch 只按 anthropic-version / x-api-key 认出「这是模型发现请求」，
-      // 不校验 key（代理凭据由它自己管理）。
+      // Magpie exposes the Anthropic-shaped catalog on the same gateway.
       headers: { "anthropic-version": "2023-06-01", "x-api-key": "PROXY_MANAGED" },
       signal: controller.signal,
     });
@@ -86,11 +158,7 @@ async function fetchCcSwitchModels(baseUrl = CC_SWITCH_PROXY_BASE_URL) {
   }
 }
 
-/**
- * 拆 CC Switch 聚合 id：`ccs-claude-<渠道key>--<模型>[1M]`。
- * key 里不会出现 `--`（CC Switch 生成 key 时会把连续连字符压掉），所以第一个 `--` 就是分隔。
- * `[1M]` 只去展示层，原始 id 保留给 CLI。
- */
+/** 兼容读取历史会话中的 CC Switch 聚合 id，避免旧会话无法恢复。 */
 function parseCcSwitchModelId(id) {
   const raw = String(id || "").trim();
   if (!/^ccs-claude-/i.test(raw)) return { channel: "", upstream: raw };
@@ -103,11 +171,7 @@ function parseCcSwitchModelId(id) {
   };
 }
 
-/**
- * 渠道展示别名的配置格式：`5yuantoken=5yuan,foo=bar`。
- * CC Switch 的 key 是它的内部渠道标识（例如 5yuantoken），飞书沿用 Chuang 的短
- * 渠道名（5yuan）。别名只影响展示；用户选完仍按原始 key 映射回 CC Switch id。
- */
+/** 历史渠道展示别名。仅用于恢复旧会话，不参与 Magpie 路由。 */
 function parseChannelAliases(value) {
   const aliases = {};
   for (const part of String(value || "").split(",")) {
@@ -117,12 +181,7 @@ function parseChannelAliases(value) {
   return aliases;
 }
 
-/**
- * 给模型条目录入展示字段。fetch 回来的和测试注入的都走这一条：
- *   channel   = cc-switch 内部渠道 key
- *   upstream  = 上游模型名（不带 [1M]）
- *   displayId = `<渠道展示名>/<上游模型名>`，就是飞书里看到的格式
- */
+/** 给 Magpie 模型条目录入展示字段，原生 id 原样作为 displayId。 */
 function enrichCcSwitchModels(items, aliases = {}) {
   return (Array.isArray(items) ? items : [])
     .map((item) => {
@@ -143,8 +202,7 @@ function enrichCcSwitchModels(items, aliases = {}) {
 }
 
 /**
- * cc-switch 在模型说明末尾写了窗口：「5yuantoken · deepseek-v4.1-flash · 265K」/「· 1M」。
- * 这是它自己发布的权威值，比 Claude CLI 对未知模型名的猜测准。
+ * 目录说明末尾的窗口：「... · 265K」/「· 1M」。
  */
 function windowFromDescription(description) {
   const text = String(description || "");
@@ -174,11 +232,8 @@ function normalizeModel(m) {
 /**
  * 传给 `claude --model` 的 id。
  *
- * cc-switch 聚合（Stack）的 id 形如 `ccs-claude-<渠道>--<模型>[1M]`：**末尾的 [1M] 是
- * cc-switch 自己写的**，Claude Code 靠它按 1M 算窗口，cc-switch 转发上游前会剥掉。
- * 所以这种 id 一律原样传，不能碰。
- *
- * 其它模型名保留上面的兜底：带方括号后缀会让 `-p` 静默卡死，剥掉更安全。
+ * 历史 CC Switch 聚合 id 原样兼容；Magpie 原生 id 只做方括号后缀兜底。
+ * 带方括号后缀会让 `-p` 静默卡死，剥掉更安全。
  */
 function cliModelId(m) {
   const raw = String(m || "").trim();
@@ -188,17 +243,7 @@ function cliModelId(m) {
 }
 
 /**
- * 飞书里展示的模型名 → cc-switch 的完整 id。
- *
- * 飞书要和 Chuang 一致，用 `<渠道>/<模型>`（5yuan/deepseek-v4.1-flash、
- * deepseek/deepseek-flash），而不是把 cc-switch 内部 id
- * `ccs-claude-<key>--<模型>` 直接甩给用户看。两者一一对应：
- *   ccs-claude-5yuantoken--deepseek-v4.1-flash → 5yuan/deepseek-v4.1-flash
- *   ccs-claude-deepseek--deepseek-flash[1M]     → deepseek/deepseek-flash
- * 1M 标记不放进展示名，转发时仍由原始 id 带上。
- *
- * 反过来，用户在飞书里选/发过来的 `5yuan/xxx`、`deepseek/xxx`，或者历史会话里
- * 的 cc-switch 原始 id，都必须无损映射回 cc-switch 的真实 id 再交给 CLI。
+ * 模型 id 的展示名。Magpie 原生 id 原样展示；历史 CC Switch id 做只读兼容。
  */
 function toDisplayModelId(id, catalog = []) {
   const raw = String(id || "").trim();
@@ -219,7 +264,7 @@ function toDisplayModelId(id, catalog = []) {
 }
 
 /**
- * 展示名 → CC Switch 原始 id。catalog 是 CC Switch /v1/models 返回的条目。
+ * 展示名 → 目录中的原始 id。仅保留给旧调用方兼容；新请求不经过此映射。
  * 匹配顺序：原始 id 精确命中 → 展示名精确命中 → 裸模型名唯一命中。
  * 裸名同时对应多个渠道时不做猜测，抛错让用户明确选。
  */
@@ -249,8 +294,8 @@ function toCcSwitchModelId(id, catalog = []) {
 }
 
 /**
- * 模型 id 的「裸模型名」：去掉 cc-switch 的渠道前缀和 1M 标记后的部分。
- * 只用来在列表里把用户配置的默认模型对上号，不参与路由——路由全在 cc-switch 那边。
+ * 模型 id 的「裸模型名」：去掉历史渠道前缀和 1M 标记后的部分。
+ * 只用于旧目录兼容，不参与 Magpie 路由。
  *   ccs-claude-deepseek--deepseek-flash[1M] → deepseek-flash
  */
 function bareModelName(id) {
@@ -350,15 +395,24 @@ class ClaudeRpcClient {
     this.env = opts.env || process.env;
     this.logLevel = opts.logLevel || "info";
     this.model = opts.model || process.env.CLAUDE_BRIDGE_MODEL || "";
-    this.ccSwitchBaseUrl = String(
-      opts.ccSwitchBaseUrl || this.env.CLAUDE_BRIDGE_CC_SWITCH_URL || CC_SWITCH_PROXY_BASE_URL
+    this.magpieBaseUrl = String(
+      opts.magpieBaseUrl
+      || this.env.CLAUDE_BRIDGE_MAGPIE_URL
+      || this.env.ANTHROPIC_BASE_URL
+      || MAGPIE_BASE_URL
     ).replace(/\/+$/, "");
     // 渠道展示别名：CC Switch 内部 key → 飞书里显示的渠道名（Chuang 同款短名）
     this.channelAliases = {
       ...parseChannelAliases(this.env.CLAUDE_BRIDGE_CHANNEL_ALIASES || "5yuantoken=5yuan"),
       ...(opts.channelAliases && typeof opts.channelAliases === "object" ? opts.channelAliases : {}),
     };
-    this.ccSwitchModels = Array.isArray(opts.ccSwitchModels) ? opts.ccSwitchModels : null;
+    this.magpieModels = Array.isArray(opts.magpieModels)
+      ? opts.magpieModels
+      : Array.isArray(opts.ccSwitchModels) ? opts.ccSwitchModels : null;
+    this.settingsFile = opts.settingsFile || CLAUDE_SETTINGS_FILE;
+    this.allowedModels = Array.isArray(opts.allowedModels)
+      ? opts.allowedModels
+      : readClaudeAllowedModels(this.settingsFile);
     this.upstreamCache = null;
     this.cwd = opts.workspaceRoot || DEFAULT_CWD;
     this.command = opts.command || CLAUDE_BIN;
@@ -422,8 +476,19 @@ class ClaudeRpcClient {
    * 返回值形状对不上会在启动时抛 "model/list returned no models"。
    */
   async listModels() {
-    const catalog = await this.loadCcSwitchModels();
-    const configuredModel = toDisplayModelId(cliModelId(this.model), catalog);
+    const configuredModel = cliModelId(this.model);
+    const magpieModels = await this.loadMagpieModels();
+    let catalog = magpieModels
+      .filter((item) => claudeModelMatchesAllowed(item, this.allowedModels, configuredModel));
+    // 白名单（Claude Code settings.json 的 availableModels）是历史静态副本：
+    // Magpie 换过模型/路由组后它一个都对不上。这种情况下以 Magpie 为准，
+    // 回退到完整目录，避免选择器被清空——否则连当前模型都选不回来。
+    if (!catalog.length && magpieModels.length) {
+      catalog = magpieModels.filter((item) => !INTERNAL_AUTO_MODEL_RE.test(String(item?.id || "")));
+      this.log(
+        `availableModels 白名单未命中任何 Magpie 模型（可能已过期），回退完整目录：${catalog.length} 条`
+      );
+    }
     const catalogWindows = new Map(
       catalog.map((item) => [item.id.toLowerCase(), Number(item.contextWindow || 0)])
     );
@@ -441,7 +506,7 @@ class ClaudeRpcClient {
         id,
         model: id,
         displayName: String(displayName || "").trim() || id,
-        // cc-switch 发布的窗口（没发布就是 0，卡片会退回 CLI 报的值）
+        // Magpie 发布的窗口（没发布就是 0，卡片会退回 CLI 报的值）
         contextWindow: catalogWindows.get(String(source?.id || rawId).toLowerCase()) || 0,
         isDefault: configuredModel ? id === configuredModel : false,
         supportedReasoningEfforts: [...SUPPORTED_EFFORTS],
@@ -455,7 +520,7 @@ class ClaudeRpcClient {
     push(configuredHit ? configuredHit.displayId : configuredModel,
       configuredHit ? configuredHit.displayName : "");
     if (configuredModel && !configuredHit) {
-      this.log(`配置的模型 "${configuredModel}" 不在 cc-switch 目录里，仍作为条目保留`);
+      this.log(`配置的模型 "${configuredModel}" 不在 Magpie 目录里，仍作为条目保留`);
     }
     if (catalog.length) {
       for (const item of catalog) push(item.displayId, item.displayName);
@@ -469,15 +534,15 @@ class ClaudeRpcClient {
   }
 
   /**
-   * cc-switch 发布的模型目录，带 TTL 缓存。
+   * Magpie 发布的模型目录，带 TTL 缓存。
    * 拉取失败时退回上一次成功的结果，避免在网络抖动时把选择器清空。
    * 每条都同时保留：
-   *   id        cc-switch 原始 id（给 claude --model 用）
-   *   displayId 飞书展示 id（`<渠道>/<模型>`，与 Chuang 同格式）
+   *   id        Magpie 原始 id（给 claude --model 用）
+   *   displayId 飞书展示 id（Magpie 原生 id）
    */
-  async loadCcSwitchModels() {
-    if (this.ccSwitchModels) {
-      return enrichCcSwitchModels(this.ccSwitchModels, this.channelAliases);
+  async loadMagpieModels() {
+    if (this.magpieModels) {
+      return enrichCcSwitchModels(this.magpieModels, this.channelAliases);
     }
     const now = Date.now();
     if (this.upstreamCache && now - this.upstreamCache.at < MODEL_CATALOG_TTL_MS) {
@@ -485,9 +550,9 @@ class ClaudeRpcClient {
     }
     let models = [];
     try {
-      models = await fetchCcSwitchModels(this.ccSwitchBaseUrl);
+      models = await fetchMagpieModels(this.magpieBaseUrl);
     } catch (error) {
-      this.log(`拉取 cc-switch 模型目录失败：${error.message}`);
+      this.log(`拉取 Magpie 模型目录失败：${error.message}`);
     }
     // 注入的测试数据也走同一套补全，渠道别名在这里统一应用
     models = enrichCcSwitchModels(models, this.channelAliases);
@@ -496,6 +561,11 @@ class ClaudeRpcClient {
     }
     this.upstreamCache = { at: now, models };
     return models;
+  }
+
+  // 兼容旧调用名；实际数据源固定为 Magpie。
+  async loadCcSwitchModels() {
+    return this.loadMagpieModels();
   }
 
   /**
@@ -509,11 +579,11 @@ class ClaudeRpcClient {
     const id = String(modelId || "").trim();
     const key = id.toLowerCase();
     try {
-      const models = await this.loadCcSwitchModels();
+      const models = await this.loadMagpieModels();
       const hit = models.find((item) => item.id.toLowerCase() === key
         || item.displayId.toLowerCase() === key);
       if (hit && Number(hit.contextWindow) > 0) return Number(hit.contextWindow);
-      // 展示 id 不带 [1M]；映射回 CC Switch 原始 id 后再判断标记
+      // 兼容旧 ccs-claude-* 目录条目的 [1M] 标记
       if (hit) {
         try {
           const rawId = toCcSwitchModelId(id, models);
@@ -544,14 +614,14 @@ class ClaudeRpcClient {
       ...(this.sessionStore?.getBackendSession(tid) || {}),
       cwd: workspaceRoot || this.cwd,
     };
-    // 飞书用的是 `5yuan/xxx` / `deepseek/xxx`；交给 CLI 前映射回 CC Switch 原始 id
-    const catalog = await this.loadCcSwitchModels();
-    const ccSwitchModelId = toCcSwitchModelId(rawModel, catalog);
-    st.modelId = ccSwitchModelId;
+    // Magpie 是唯一模型网关。飞书/会话中的模型 id 原样交给 Claude CLI；
+    // 不再经过 CC Switch 目录校验，也不把 group/claude 重写成 ccs-claude-*。
+    const claudeModelId = cliModelId(rawModel);
+    st.modelId = claudeModelId;
     delete st.modelProvider;
-    // 先把窗口按 cc-switch 目录定下来（异步拉一次目录，有 5 分钟缓存）
+    // 先把窗口按 Magpie 目录定下来（异步拉一次目录，有 5 分钟缓存）
     try {
-      st.contextWindow = await this.contextWindowForModel(ccSwitchModelId);
+      st.contextWindow = await this.contextWindowForModel(claudeModelId);
     } catch {}
     this.threads.set(tid, st);
     const turnId = randomUUID();
@@ -584,12 +654,11 @@ class ClaudeRpcClient {
 
     const args = [...this.commandArgs, "-p", prompt,
       "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
-    // 原样传给 CLI：带 ccs-claude-<渠道>--<模型> 前缀的 id 由 cc-switch 自己解码转发。
-    // 桥不许剥离/改写前缀——前缀就是路由，剥了就掉回默认渠道。
-    const m = ccSwitchModelId;
+    // 原样传给 CLI。`group/claude` 等 Magpie 路由 id 由 Magpie 解析。
+    const m = claudeModelId;
     if (m) args.push("--model", m);
     if (m !== String(rawModel || "").trim() && rawModel) {
-      this.log(`model "${rawModel}" → "${m}"（映射到 CC Switch 渠道 id）`);
+      this.log(`model "${rawModel}" → "${m}"（归一化后传给 Claude CLI）`);
     }
     const normalizedEffort = normalizeEffort(effort);
     if (normalizedEffort) args.push("--effort", normalizedEffort);
@@ -920,8 +989,11 @@ module.exports = {
   ClaudeRpcClient,
   CodexRpcClient: ClaudeRpcClient,
   bareModelName,
-  fetchCcSwitchModels,
+  fetchMagpieModels,
+  fetchCcSwitchModels: fetchMagpieModels,
   parseCcSwitchModelId,
+  readClaudeAllowedModels,
+  readClaudeSettingsModels,
   toCcSwitchModelId,
   toDisplayModelId,
 };
