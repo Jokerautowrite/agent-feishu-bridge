@@ -65,6 +65,19 @@ async function handleStopCommand(runtime, normalized) {
 }
 
 function handleCodexMessage(runtime, message, onThreadIdle) {
+  if (message?.method === "thread/goal/cleared"
+    || (message?.method === "thread/goal/updated" && message.params?.goal?.status === "complete")) {
+    runtime.goalReplyContextByThreadId?.delete(message.params?.threadId);
+    return;
+  }
+  if (message?.method === "turn/started" || message?.method === "turn/start") {
+    const id = message.params?.threadId;
+    const route = runtime.goalReplyContextByThreadId?.get(id);
+    // Keep the final reply address even if the goal completes before the turn does.
+    if (route && !runtime.pendingChatContextByThreadId.has(id)) {
+      runtime.pendingChatContextByThreadId.set(id, { ...route });
+    }
+  }
   // 迟到 / 串轮的旧 turn 终态（完成/失败/取消/流断开）：
   // 一旦与本窗口当前 run 的 turn 不一致，就整条丢弃——既不投递飞书，
   // 也不清理运行态。否则旧终态会把新 turn 的 pendingChatContext、
@@ -134,7 +147,8 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
   if (!outbound.payload.turnId) {
     outbound.payload.turnId = runtime.activeTurnIdByThreadId.get(threadId) || "";
   }
-  const context = runtime.pendingChatContextByThreadId.get(threadId);
+  const context = runtime.pendingChatContextByThreadId.get(threadId)
+    || runtime.goalReplyContextByThreadId?.get(threadId);
   if (context) {
     outbound.payload.chatId = context.chatId;
     outbound.payload.threadKey = context.threadKey;
@@ -454,7 +468,8 @@ function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
       || runtime.activeTurnIdByThreadId.get(threadId)
       || ""
   ).trim();
-  const chatId = String(runtime.pendingChatContextByThreadId.get(threadId)?.chatId || "").trim();
+  const chatId = String(runtime.pendingChatContextByThreadId.get(threadId)?.chatId
+    || runtime.goalReplyContextByThreadId?.get(threadId)?.chatId || "").trim();
   if (!threadId || !turnId || !chatId) {
     return;
   }

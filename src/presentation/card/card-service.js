@@ -1333,8 +1333,8 @@ function resolveReplyCardEffort(runtime, entry) {
     return capturedEffort;
   }
 
-  return resolveConfiguredReplyEffort(runtime, entry?.threadId)
-    || String(runtime?.config?.defaultCodexEffort || "").trim();
+  // The bind-time default is not evidence of the effort sent for this turn.
+  return resolveConfiguredReplyEffort(runtime, entry?.threadId);
 }
 
 function buildCardKitFooter(runtime, entry) {

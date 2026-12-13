@@ -225,18 +225,16 @@ async function handleNewCommand(runtime, normalized) {
     return;
   }
 
-  // 每次新建会话强制拉一次最新模型目录：模型中心（Magpie）刚改过模型或
-  // 路由组时，新线程应立刻可见新列表，而不是等缓存 TTL 过期。
   try {
-    await loadAvailableModels(runtime, { forceRefresh: true });
-  } catch (error) {
-    console.warn(`[codex-im] new command model catalog refresh failed: ${error.message}`);
-  }
-
-  try {
-    const createdThreadId = await queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, () => (
-      createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized })
-    ));
+    const createdThreadId = await queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, async () => {
+      // Reserve the queue before refreshing the model catalog so the next message cannot use the old thread.
+      try {
+        await loadAvailableModels(runtime, { forceRefresh: true });
+      } catch (error) {
+        console.warn(`[codex-im] new command model catalog refresh failed: ${error.message}`);
+      }
+      return createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized });
+    });
     console.log(
       `[codex-im] new command created thread=${createdThreadId} `
       + `binding=${bindingKey} workspace=${workspaceRoot}`
@@ -408,7 +406,6 @@ function shouldRecreateThread(error) {
     || message.includes("no rollout found for thread id")
     || message.includes("session not found")
     || message.includes("session get failed")
-    || message.includes("but your current provider is")
     || (message.includes("failed to restore session") && message.includes("404"));
 }
 

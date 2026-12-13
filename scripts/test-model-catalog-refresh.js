@@ -9,11 +9,14 @@
  */
 const assert = require("node:assert/strict");
 const {
+  handleEffortCommand,
   loadAvailableModels,
   reconcileWorkspaceModelSelections,
   showStatusPanel,
 } = require("../src/domain/workspace/workspace-service");
-const { findModelByQuery } = require("../src/shared/model-catalog");
+const { handlePanelCardAction } = require("../src/app/command-dispatcher");
+const { CodexRpcClient } = require("../src/infra/codex/rpc-client");
+const { findModelByQuery, extractModelCatalogFromListResponse } = require("../src/shared/model-catalog");
 const {
   CodexProviderRouter,
   isChatModelId,
@@ -184,21 +187,24 @@ async function testMagpieQualifiedIdsAreNotPrefixedTwice() {
     providers: {
       magpie: {
         baseURL: "http://magpie.example/v1",
-        models: ["group/codex"],
+        models: ["group/codex", "5yuan/gpt-6.2-sol", "5yuan-claude/claude-opus-5-5", "deepseek/deepseek-flash"],
       },
+      "5yuan": { baseURL: "https://5yuan.example/v1", models: ["gpt-6.3-astra"] },
     },
-    defaultProvider: "magpie",
-    defaultModel: "magpie/group/codex",
-    fetchImpl: async () => ({
+    defaultProvider: "5yuan",
+    defaultModel: "5yuan/gpt-6.3-astra",
+    fetchImpl: async (url) => ({
       ok: true,
       status: 200,
       json: async () => ({
-        data: [
+        data: url.startsWith("https://5yuan.example/") ? [{ id: "gpt-6.3-astra" }] : [
           { id: "group/codex" },
           { id: "auto/deepseek-v4-pro" },
           { id: "5yuan/gpt-6.2-sol" },
           { id: "5yuan-claude/claude-opus-5-5" },
           { id: "deepseek/deepseek-flash" },
+          { id: "dot/gpt-6.1-terra" },
+          { id: "group/role-reviewer" },
         ],
       }),
     }),
@@ -209,7 +215,14 @@ async function testMagpieQualifiedIdsAreNotPrefixedTwice() {
     "5yuan/gpt-6.2-sol",
     "5yuan-claude/claude-opus-5-5",
     "deepseek/deepseek-flash",
+    "5yuan/gpt-6.3-astra",
   ]);
+  assert.deepEqual(router.resolveSelection("5yuan-claude/claude-opus-5-5"), {
+    provider: "magpie", model: "5yuan-claude/claude-opus-5-5", qualified: true,
+  });
+  assert.deepEqual(router.resolveSelection("5yuan/gpt-6.3-astra"), {
+    provider: "5yuan", model: "gpt-6.3-astra", qualified: true,
+  });
 }
 
 function createReconcileRuntime({ bindings, defaultModel = "", defaultEffort = "", models }) {
@@ -229,6 +242,48 @@ function createReconcileRuntime({ bindings, defaultModel = "", defaultEffort = "
     },
     state,
   };
+}
+
+async function testHighEffortsSurviveIncompleteDiscovery() {
+  const model = "live/fixture";
+  const levels = ["medium", "high", "xhigh", "max", "ultra"];
+  const router = new CodexProviderRouter({
+    providers: { live: { baseURL: "https://live.example/v1", models: ["fixture"] } },
+    fetchImpl: async () => ({ json: async () => ({ data: [{ id: "fixture" }] }) }),
+  });
+  const runtime = createReconcileRuntime({
+    bindings: { chat: { codexParamsByWorkspaceRoot: { "/proj": { model, effort: "high" } } } },
+    defaultModel: model, defaultEffort: "medium",
+  });
+  let models = [{ model, supportedReasoningEfforts: levels }];
+  runtime.sessionStore.getAvailableModelCatalog = () => ({ models, updatedAt: new Date().toISOString() });
+  runtime.sessionStore.setAvailableModelCatalog = (next) => { models = next; };
+  runtime.codex = router;
+  runtime.resolveReplyToMessageId = () => "msg";
+  runtime.getBindingContext = () => ({ bindingKey: "chat", workspaceRoot: "/proj" });
+  runtime.getCodexParamsForWorkspace = runtime.sessionStore.getCodexParamsForWorkspace;
+  runtime.showStatusPanel = async () => {};
+  runtime.queueCardActionWithFeedback = (_, __, run) => run();
+  runtime.handleEffortCommand = (message) => handleEffortCommand(runtime, message);
+  const client = new CodexRpcClient({});
+  client.sendRequest = (method, params) => { assert.equal(method, "turn/start"); return params; };
+  router.clients.set("live", client);
+  for (const effort of ["ultra", "max", "xhigh"]) {
+    await handlePanelCardAction(runtime, { action: "set_effort", selectedValue: effort }, {});
+    await loadAvailableModels(runtime, { forceRefresh: true });
+    const saved = runtime.getCodexParamsForWorkspace("chat", "/proj");
+    assert.equal(saved.effort, effort, "missing metadata must not clear the selected effort");
+    const params = await router.sendUserMessage({ ...saved, threadId: "thread", text: "test" });
+    assert.equal(params.effort, effort);
+  }
+  const explicit = extractModelCatalogFromListResponse({ data: [
+    { id: model, supported_reasoning_levels: [{ effort: "medium" }, { value: "high" }] },
+  ] }, models);
+  assert.deepEqual(explicit[0].supportedReasoningEfforts, ["medium", "high"]);
+  const other = extractModelCatalogFromListResponse(await router.listModels(), [
+    { model: "other/fixture", supportedReasoningEfforts: levels },
+  ]);
+  assert.ok(!other[0].supportedReasoningEfforts.includes("ultra"));
 }
 
 function testReconcileRewritesLegacyPrefixAndClearsDeadEffort() {
@@ -324,6 +379,7 @@ async function main() {
   testBareModelQueryPrefersDefaultNamespace();
   await testProviderRouterUsesLiveProviderCatalog();
   await testMagpieQualifiedIdsAreNotPrefixedTwice();
+  await testHighEffortsSurviveIncompleteDiscovery();
   testReconcileRewritesLegacyPrefixAndClearsDeadEffort();
   testReconcileFallsBackToBackendDefaultWhenModelVanished();
   testReconcileLeavesValidSelectionsAlone();

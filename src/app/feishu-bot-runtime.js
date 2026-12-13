@@ -1,3 +1,4 @@
+const { restrictModels, policyCatalog } = require("../shared/model-policy");
 const { readConfig } = require("../infra/config/config");
 const { SessionStore } = require("../infra/storage/session-store");
 // 后端可切：统一由 src/infra/backend-registry.js 注册并通过 AGENT_BRIDGE_BACKEND 选择。
@@ -97,6 +98,7 @@ async function retryBackendStartup(operation) {
 class FeishuBotRuntime {
   constructor(config = readConfig()) {
     this.config = config;
+    this.backend = AGENT_BRIDGE_BACKEND;
     this.sessionStore = new SessionStore({ filePath: config.sessionsFile });
     const codexClientOptions = {
       endpoint: config.codexEndpoint,
@@ -114,14 +116,19 @@ class FeishuBotRuntime {
     const useProviderRouter = AGENT_BRIDGE_BACKEND === "codex"
       && config.codexProviders
       && Object.keys(config.codexProviders).length > 0;
+    if (AGENT_BRIDGE_BACKEND === "codex" && config.allowedModels?.length && !useProviderRouter) {
+      throw new Error("Pinned routes require a valid Codex provider configuration");
+    }
     this.codex = useProviderRouter
       ? createCodexClient({
         ...codexClientOptions,
         codexProviders: config.codexProviders,
         codexDefaultProvider: config.codexDefaultProvider,
+        codexResumeAliases: config.codexResumeAliases,
         defaultCodexModel: config.defaultCodexModel,
       })
       : new CodexRpcClient(codexClientOptions);
+    restrictModels(this.codex, config, this.sessionStore);
     this.codexAppServerProfile = config.codexAppServerProfile || "";
     this.lark = null;
     this.client = null;
@@ -330,7 +337,7 @@ class FeishuBotRuntime {
   }
 
   async refreshAvailableModelCatalogAtStartup() {
-    const cachedCatalog = this.sessionStore.getAvailableModelCatalog();
+    const cachedCatalog = policyCatalog(this.sessionStore, this.config);
     let models = [];
     // CodexProviderRouter 直接聚合各 provider 的 /v1/models；失败时再回退
     // opencodex 的 /v1/models，最后使用本地缓存。
@@ -343,7 +350,7 @@ class FeishuBotRuntime {
           15000
         )),
       ]);
-      models = extractModelCatalogFromListResponse(response);
+      models = extractModelCatalogFromListResponse(response, cachedCatalog?.models);
       if (models.length) {
         console.log(`[codex-im] model catalog refreshed from provider catalogs: ${models.length} entries`);
       }
@@ -351,7 +358,7 @@ class FeishuBotRuntime {
       cliError = error;
       models = [];
     }
-    if (!models.length && AGENT_BRIDGE_CAPABILITIES.opencodexModelFallback) {
+    if (!models.length && !this.config.allowedModels?.length && AGENT_BRIDGE_CAPABILITIES.opencodexModelFallback) {
       const openCodexUrl = (
         this.config.opencodexModelsUrl
         || process.env.OPENCODEX_MODELS_URL
@@ -763,7 +770,7 @@ class FeishuBotRuntime {
     await this.codex.restartSpawn({ appServerProfile: nextProfile });
     this.codexAppServerProfile = nextProfile;
     const response = await this.codex.listModels();
-    const models = extractModelCatalogFromListResponse(response);
+    const models = extractModelCatalogFromListResponse(response, this.sessionStore.getAvailableModelCatalog()?.models);
     if (models.length) {
       this.sessionStore.setAvailableModelCatalog(models);
     }

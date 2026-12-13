@@ -181,6 +181,8 @@ AGENT_BRIDGE_PROJECTS_ROOT=/path/to/projects
 
 `AGENT_BRIDGE_DEFAULT_CODEX_*` 是为兼容早期 Codex 版本保留的通用运行参数名，对其他后端同样生效。
 
+需要限定模型出口时，设置 `AGENT_BRIDGE_ALLOWED_MODELS`（逗号分隔的完整 ID，须含默认模型）。目录刷新、离线缓存与发送只接受这些路由，未设置时保持原行为。Codex 须配置路由文件；旧会话更换供应商时可在该文件添加 `"resumeAliases": {"legacy":"gateway"}`，仅在旧会话恢复被拒绝时沿用原名称，地址和认证仍来自新供应商。
+
 后端常用配置：
 
 ```dotenv
@@ -248,6 +250,7 @@ Gemini 的无界面模式无法把终端交互式确认原样转发到飞书。�
 | `/model <modelId>` | 设置模型 |
 | `/effort` | 查看可用推理强度 |
 | `/effort <值>` | 设置推理强度 |
+| `/goal [set <目标>\|pause\|resume\|clear confirm]` | 查看、开启、暂停、恢复或清除当前线程的 Codex 持久目标（管理员私聊，需要服务端支持） |
 | `/profile` | 查看运行配置 |
 | `/approve` | 批准当前操作 |
 | `/reject` | 拒绝当前操作 |

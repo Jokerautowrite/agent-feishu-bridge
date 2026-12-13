@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 const assert = require("assert");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { readConfig } = require("../src/infra/config/config");
 
 const keys = [
@@ -14,8 +17,12 @@ const keys = [
   "CODEX_IM_DEFAULT_CODEX_MODEL",
 ];
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-runtime-config-"));
 try {
   for (const key of keys) delete process.env[key];
+  const providerFile = path.join(fixtureDir, "providers.json");
+  fs.writeFileSync(providerFile, JSON.stringify({ defaultModel: "fixture/group/codex" }));
+  process.env.AGENT_BRIDGE_CODEX_PROVIDERS_FILE = providerFile;
   assert.strictEqual(readConfig().codexTurnStartTimeoutMs, 60000);
   assert.strictEqual(readConfig().attachmentExportDir, "");
   process.env.AGENT_BRIDGE_CODEX_TURN_START_TIMEOUT_MS = "172800000";
@@ -57,7 +64,7 @@ try {
   process.env.AGENT_BRIDGE_BACKEND = "codex";
   assert.strictEqual(
     readConfig().defaultCodexModel,
-    "magpie/group/codex",
+    "fixture/group/codex",
     "codex backend still reads the multi-provider default"
   );
   delete process.env.AGENT_BRIDGE_BACKEND;
@@ -81,5 +88,6 @@ try {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
+  fs.rmSync(fixtureDir, { recursive: true });
 }
 console.log("runtime config fixtures ok");

@@ -739,6 +739,11 @@ function buildHelpCardText() {
       "查看或设置推理强度（低/中/高/极高）。",
     ],
     [
+      "**Codex 持久目标（管理员私聊）**",
+      "`/goal`、`/goal 目标`、`/goal pause`、`/goal resume`、`/goal clear confirm`",
+      "目标只对当前 Codex 线程生效，与模型推理强度独立。",
+    ],
+    [
       "**发送项目内文件**",
       "`/send 文件路径`",
       "把当前项目里的文件发送到会话。",

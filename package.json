@@ -61,8 +61,9 @@
     "test:active-turn-steer": "node ./scripts/test-active-turn-steer.js",
     "test:thread-windows": "node ./scripts/test-thread-windows.js && node ./scripts/test-thread-scoped-binding.js",
     "test:new-thread-isolation": "node ./scripts/test-new-thread-isolation.js",
+    "test:model-policy": "node ./scripts/test-model-policy.js",
     "test:model-catalog": "node ./scripts/test-model-catalog-refresh.js",
-    "test:inbound-handler": "node ./scripts/test-inbound-handler.js",
+    "test:inbound-handler": "node ./scripts/test-inbound-handler.js && node ./scripts/test-private-text-hook.js",
     "test:runtime-resilience": "node ./scripts/test-runtime-resilience.js",
     "test:session-store-flush": "node ./scripts/test-session-store-flush.js",
     "test:feishu-client-retry": "node ./scripts/test-feishu-client-retry.js",
@@ -92,7 +93,7 @@
     "test:group-authz": "node ./scripts/test-group-authz.js",
     "privacy:scan": "node ./scripts/privacy-scan.js",
     "pack:dry-run": "npm pack --dry-run",
-    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:runtime-resilience && npm run test:session-store-flush && npm run test:feishu-client-retry && npm run test:codex-context-progress && npm run test:chuang-progress-reasoning && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
+    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:model-policy && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:runtime-resilience && npm run test:session-store-flush && npm run test:feishu-client-retry && npm run test:codex-context-progress && npm run test:chuang-progress-reasoning && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
     "test:approval-resolution": "node ./scripts/test-approval-resolution.js && node ./scripts/test-interactions.js && node ./scripts/test-opencode-steer-failure.js",
     "test:codex-provider-router": "node ./scripts/test-codex-provider-router.js"
   },
@@ -101,13 +102,16 @@
     "@opencode-ai/sdk": "^1.15.10",
     "axios": "^1.19.0",
     "dotenv": "^16.4.7",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "overrides": {
     "axios": "^1.19.0",
     "form-data": "^4.0.6",
-    "protobufjs": "^7.6.5",
+    "protobufjs": "^7.6.6",
     "qs": "^6.16.0",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2",
+    "@opencode-ai/sdk": {
+      "cross-spawn": "7.1.2"
+    }
   }
 }

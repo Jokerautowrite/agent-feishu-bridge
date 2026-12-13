@@ -3,7 +3,10 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { buildWelcomeCard } = require("../src/presentation/card/builders");
+const { buildHelpCardText, buildWelcomeCard } = require("../src/presentation/card/builders");
+const { normalizeFeishuTextEvent } = require("../src/presentation/message/normalizers");
+const { dispatchTextCommand } = require("../src/app/command-dispatcher");
+const { sendApprovalPrompt } = require("../src/domain/approval/approval-service");
 
 const root = path.resolve(__dirname, "..");
 const docs = ["README.md", "docs/使用说明.md", "docs/飞书云文档正文.md"];
@@ -25,4 +28,86 @@ for (const installer of ["install.ps1", "install.sh"]) {
   assert.match(content, /gemini/, `${installer} should offer the Gemini backend`);
 }
 
-console.log("command docs fixtures ok");
+assert.match(buildHelpCardText(), /\/goal resume/);
+
+async function testGoalCommands() {
+  const calls = [];
+  let goal = null;
+  let selectedThread = "synthetic-thread";
+  let reply;
+  const runtime = {
+    backend: "codex",
+    config: { adminOpenIds: ["synthetic-owner"] },
+    getCurrentThreadContext: () => ({ bindingKey: "binding", workspaceRoot: "/fixture", threadId: selectedThread }),
+    getCodexParamsForWorkspace: () => ({ model: "fixture-model" }),
+    ensureThreadResumed: async (...args) => {
+      assert.deepEqual(args, ["synthetic-thread", "fixture-model"]);
+      assert.equal(runtime.goalReplyContextByThreadId.get(args[0]).chatId, "private-chat");
+    },
+    sendInfoCardMessage: async (message) => { reply = message; },
+    codex: { sendRequest: async (method, params) => {
+      calls.push([method, params]);
+      assert.equal(params.threadId, "synthetic-thread");
+      if (method === "thread/goal/get") return { result: { goal } };
+      assert.equal(params.origin, "user");
+      if (method === "thread/goal/clear") {
+        goal = null;
+        return { result: { cleared: true } };
+      }
+      assert.equal(method, "thread/goal/set");
+      if (params.status === "active") {
+        assert.equal(runtime.goalReplyContextByThreadId.get(params.threadId).chatId, "private-chat");
+      }
+      goal = { ...goal, ...params };
+      return { result: { goal } };
+    } },
+  };
+  function command(text, { chatType = "p2p", senderType = "user", openId = "synthetic-owner", chatId = "private-chat" } = {}) {
+    const event = {
+      sender: { sender_type: senderType, sender_id: { open_id: openId, user_id: "synthetic-owner" } },
+      message: { chat_id: chatId, chat_type: chatType, message_type: "text", message_id: "message", content: JSON.stringify({ text }) },
+    };
+    return dispatchTextCommand(runtime, normalizeFeishuTextEvent(event, runtime.config));
+  }
+  assert.equal(await command("/goal Repair fixture", { chatType: "group" }), true);
+  await command("/goal Repair fixture", { senderType: "app" });
+  await command("/goal Repair fixture", { openId: "" });
+  assert.equal(calls.length, 0, "only a private administrator user may access Goals");
+  await command("/codex goal");
+  assert.match(reply.text, /没有持久目标/);
+  assert.equal(runtime.goalReplyContextByThreadId.size, 0);
+  await command("/goal clear");
+  assert.equal(calls.length, 1, "clear must require explicit confirmation");
+  await command("/goal set Repair fixture");
+  assert.equal(goal.objective, "Repair fixture");
+  await command("/goal pause");
+  await command("/goal Do not overwrite");
+  assert.equal(goal.status, "paused");
+  assert.equal(goal.objective, "Repair fixture");
+  const before = calls.length;
+  await command("/goal resume", { chatId: "different-chat" });
+  assert.equal(calls.length, before);
+  assert.match(reply.text, /原私聊/);
+  await command("/goal resume");
+  assert.equal(goal.status, "active");
+
+  runtime.pendingChatContextByThreadId = new Map();
+  runtime.bindingKeyByThreadId = new Map();
+  runtime.pendingApprovalByThreadId = new Map([[goal.threadId, { requestId: "synthetic-request" }]]);
+  runtime.sendInteractiveApprovalCard = async ({ chatId }) => assert.equal(chatId, "private-chat");
+  assert.equal(await sendApprovalPrompt(runtime, { threadId: goal.threadId }), true);
+
+  await command("/goal clear confirm");
+  assert.equal(goal, null);
+  assert.equal(runtime.goalReplyContextByThreadId.size, 0);
+  selectedThread = "";
+  const count = calls.length;
+  await command("/goal set New objective");
+  assert.equal(calls.length, count);
+  assert.match(reply.text, /没有可操作/);
+}
+
+testGoalCommands().then(() => console.log("command docs and goal fixtures ok")).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

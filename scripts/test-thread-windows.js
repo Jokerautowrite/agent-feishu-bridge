@@ -170,6 +170,24 @@ async function testNewRaces() {
   assert.deepEqual(runtime.sessionStore.getRecentThreadIdsForWorkspace(bindingKey, workspaceRoot), ["thread-2", "thread-1"]);
 }
 
+async function testSlowModelCatalogDoesNotLetMessageOvertakeNew() {
+  const runtime = createRuntime();
+  await runtime.handleNewCommand(context());
+  const catalog = deferred();
+  runtime.codex.listModels = () => catalog.promise;
+  const creating = runtime.handleNewCommand(context());
+  const sending = onFeishuTextEvent(runtime, textEvent("after-new", "new thread only"));
+  try {
+    await tick();
+    assert.equal(runtime.sent.length, 0, "message waits while the new thread refreshes its models");
+  } finally {
+    catalog.resolve({ result: { data: [] } });
+    await Promise.all([creating, sending]);
+  }
+  assert.equal(selected(runtime), "thread-2");
+  assert.deepEqual(runtime.sent.map(({ threadId }) => threadId), ["thread-2"]);
+}
+
 async function testSlowReactionAndFailedNew() {
   const runtime = createRuntime();
   await runtime.handleNewCommand(context());
@@ -270,7 +288,7 @@ async function testSwitchOrderingAndActiveWindows() {
   assert.equal(selected(runtime), "thread-1", "switch to the formerly current window is evaluated after queued New");
 }
 
-async function testLateReplyDoesNotCleanNextTurn() {
+function createEventRuntime() {
   const runtime = createRuntime();
   for (const name of [
     "assistantDeltaSeenByRunKey", "turnFailureTextByRunKey", "activeTurnStartedAtByThreadId",
@@ -279,6 +297,32 @@ async function testLateReplyDoesNotCleanNextTurn() {
   ]) runtime[name] = new Map();
   runtime.pruneRuntimeMapSizes = () => {};
   runtime.clearPendingReactionForThread = async () => {};
+  return runtime;
+}
+
+async function testGoalContinuationRouting() {
+  const runtime = createEventRuntime();
+  const threadId = "goal-window";
+  const delivered = [];
+  runtime.deliverToFeishu = async event => delivered.push(event);
+  runtime.goalReplyContextByThreadId = new Map([[threadId, { chatId: "private-chat", threadKey: "topic" }]]);
+  for (const id of ["first", "second"]) {
+    handleCodexMessage(runtime, { method: "turn/started", params: { threadId, turn: { id } } });
+    if (id === "second") {
+      handleCodexMessage(runtime, { method: "thread/goal/updated", params: { threadId, goal: { status: "complete" } } });
+    }
+    handleCodexMessage(runtime, { method: "item/agentMessage/delta", params: { threadId, turnId: id, delta: id } });
+    handleCodexMessage(runtime, { method: "turn/completed", params: { threadId, turn: { id, status: "completed" } } });
+    await tick();
+    assert.equal(runtime.pendingChatContextByThreadId.has(threadId), false);
+  }
+  assert.equal(runtime.goalReplyContextByThreadId.size, 0);
+  assert.deepEqual(delivered.filter(e => e.type === "im.agent_reply").map(e => e.payload.text), ["first", "second"]);
+  assert.ok(delivered.every(e => e.payload.chatId === "private-chat" && e.payload.threadKey === "topic"));
+}
+
+async function testLateReplyDoesNotCleanNextTurn() {
+  const runtime = createEventRuntime();
   const delivered = [];
   const gate = deferred();
   runtime.deliverToFeishu = async (event) => { delivered.push(event); await gate.promise; };
@@ -417,11 +461,13 @@ async function main() {
   await testFreshBindingDoesNotScanHistory();
   await testIndependentWindowsAndResume();
   await testNewRaces();
+  await testSlowModelCatalogDoesNotLetMessageOvertakeNew();
   await testSlowReactionAndFailedNew();
   await testHistoryOutageAndResumeFailure();
   await testCardScopeAndFeedbackRace();
   await testSwitchOrderingAndActiveWindows();
   await testLateReplyDoesNotCleanNextTurn();
+  await testGoalContinuationRouting();
   await testStaleTerminalEventsDoNotMutateCurrentTurn();
   await testCurrentTerminalEventsStillComplete();
   console.log("thread window fixtures ok (offline; synthetic persistence files retained)");

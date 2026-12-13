@@ -115,6 +115,42 @@ function splitQualifiedModelId(m) {
   };
 }
 
+async function fetchJson(url, timeoutMs, headers = {}) {
+  const resp = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
+
+// 从 provider 的 baseURL 动态拉 /v1/models（与 codex 桥 provider router 同一思路），
+// 返回 [{ id, displayName, contextWindow }]。网关新上/改名的模型据此自动出现。
+async function fetchProviderModelCatalog(baseURL, apiKey, timeoutMs = 6000) {
+  if (!baseURL) return [];
+  const url = `${String(baseURL).replace(/\/+$/, "")}/models`;
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  try {
+    const parsed = await fetchJson(url, timeoutMs, headers);
+    const list = Array.isArray(parsed?.data)
+      ? parsed.data
+      : Array.isArray(parsed?.models)
+        ? parsed.models
+        : Array.isArray(parsed)
+          ? parsed
+          : [];
+    return list
+      .map((item) => ({
+        id: normalizeModelId(item?.id || item?.model || ""),
+        displayName: String(item?.display_name || item?.name || "").trim(),
+        contextWindow: Number(
+          item?.context_window || item?.max_input_tokens || item?.context_length || 0
+        ),
+      }))
+      .filter((item) => item.id);
+  } catch (e) {
+    return [];
+  }
+}
+
 function extractTextFromParts(parts) {
   if (!Array.isArray(parts)) return "";
   return parts
@@ -172,6 +208,7 @@ class OpencodeRpcClient {
     this.sseReady = new Promise((resolve) => { this.sseReadyResolve = resolve; });
     this.configCache = null;          // opencode /config 缓存
     this.configFetched = false;       // 是否已拉过 /config
+    this.providerCatalogCache = new Map(); // providerId -> Map(modelId -> { displayName, contextWindow }) 动态目录
   }
 
   // ── 生命周期 ────────────────────────────────────────
@@ -451,13 +488,33 @@ class OpencodeRpcClient {
   }
 
   async listModels() {
-    const resp = await fetch(`${this.serverUrl}/config`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
-    const config = resp.ok ? await resp.json() : {};
+    const headers = buildAuthHeaders();
+    const config = await fetchJson(`${this.serverUrl}/config`, 5000, headers).catch(() => ({}));
     this.configCache = config;
     this.configFetched = true;
+    const providers = config?.provider || {};
+
+    // 动态拉各 provider 真实 /v1/models，和 codex 桥的 provider router 同一思路：
+    // 网关新上/改名的模型不必再手改 opencode.json 就能进飞书 /model 列表。
+    const resolvedProviders = await fetchJson(`${this.serverUrl}/config/providers`, 8000, headers)
+      .then((r) => (Array.isArray(r?.providers) ? r.providers : []))
+      .catch(() => []);
+    const dynamicById = new Map(); // providerId -> Map(modelId -> { displayName, contextWindow })
+    await Promise.all(resolvedProviders.map(async (p) => {
+      const providerId = String(p?.id || "").trim();
+      if (!providerId) return;
+      const opts = p?.options || {};
+      const catalog = await fetchProviderModelCatalog(opts.baseURL, opts.apiKey);
+      if (!catalog.length) return;
+      const map = new Map();
+      for (const m of catalog) map.set(m.id, m);
+      dynamicById.set(providerId, map);
+    }));
+    // 缓存动态目录，供 resolveModelSelection / 上下文窗口查询复用
+    this.providerCatalogCache = dynamicById;
+
     const models = [];
     const seen = new Set();
-    const providers = config?.provider || {};
     let configured = normalizeModelId(config?.model || "");
     if (configured && !splitQualifiedModelId(configured)) {
       for (const [providerId, provider] of Object.entries(providers)) {
@@ -467,26 +524,37 @@ class OpencodeRpcClient {
         }
       }
     }
-    const push = (id) => {
+    const displayFor = (providerId, modelId) =>
+      dynamicById.get(providerId)?.get(modelId)?.displayName || "";
+    const push = (id, displayName) => {
       const n = normalizeModelId(id);
       if (n && !seen.has(n)) {
         seen.add(n);
         models.push({
           id: n,
           model: n,
-          displayName: n,
+          displayName: displayName || n,
           isDefault: n === configured,
           supportedReasoningEfforts: [...SUPPORTED_EFFORTS],
         });
       }
     };
-    if (configured) push(configured);
+    if (configured) {
+      const q = splitQualifiedModelId(configured);
+      push(configured, q ? displayFor(q.providerID, q.modelID) : "");
+    }
     // 飞书的模型 ID 必须带渠道前缀，避免 5yuan 与官方 DeepSeek 同名模型
     // 在列表里无法区分，也防止切换时静默落到错误渠道。
     for (const [providerId, provider] of Object.entries(providers)) {
       const modelsById = provider?.models || {};
       for (const modelId of Object.keys(modelsById)) {
-        push(`${providerId}/${modelId}`);
+        push(`${providerId}/${modelId}`, displayFor(providerId, modelId));
+      }
+    }
+    // 动态目录里 config 未声明的模型也加进来（网关新增的）
+    for (const [providerId, catalog] of dynamicById) {
+      for (const [modelId, info] of catalog) {
+        push(`${providerId}/${modelId}`, info.displayName);
       }
     }
     // 保底：如果上面什么都没解析出来，给一个占位
@@ -517,7 +585,12 @@ class OpencodeRpcClient {
     if (qualified) {
       const provider = providers[qualified.providerID];
       const available = provider?.models || {};
-      if (Object.keys(providers).length && (!provider || !available[qualified.modelID])) {
+      // 动态目录（各 provider /v1/models）里出现的模型也直接放行，
+      // 否则 /model 列表里能选的网关新模型到发送时会被这里挡掉。
+      const dynamic = this.providerCatalogCache?.get(qualified.providerID);
+      const knownStatically = !!available[qualified.modelID];
+      const knownDynamically = !!dynamic?.has(qualified.modelID);
+      if (Object.keys(providers).length && (!provider || (!knownStatically && !knownDynamically))) {
         throw new Error(`OpenCode 模型不存在：${qualified.id}`);
       }
       return { providerID: qualified.providerID, modelID: qualified.modelID };
@@ -572,6 +645,9 @@ class OpencodeRpcClient {
           const pid = String(model?.providerID || "");
           const window = findModelContextWindow(this.configCache, pid, modelId);
           if (window > 0) return window;
+          // 静态 config 没有的模型，用动态目录里的 context_window 兜底
+          const dynWindow = pid && this.providerCatalogCache?.get(pid)?.get(modelId)?.contextWindow;
+          if (dynWindow > 0) return dynWindow;
           if (pid) {
             const providerVal = pid.startsWith("sub2/") ? pid : pid;
             const w2 = findModelContextWindow(this.configCache, providerVal, modelId);

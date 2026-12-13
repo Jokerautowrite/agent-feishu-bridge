@@ -93,6 +93,21 @@ async function onFeishuTextEvent(runtime, event) {
     if (await runtime.dispatchTextCommand(normalized)) {
       return;
     }
+    const hook = runtime.extensions?.privateText;
+    if (typeof hook === 'function' && normalized.chatType === 'p2p' &&
+        event.message?.message_type === 'text' && event.sender?.sender_type === 'user' &&
+        event.sender?.sender_id?.open_id === normalized.senderId && normalized.senderId &&
+        Array.isArray(runtime.config.adminOpenIds) && runtime.config.adminOpenIds.includes(normalized.senderId) &&
+        normalized.chatId && normalized.messageId) {
+      const reply = await hook({
+        sender: normalized.senderId, chat: normalized.chatId, message: normalized.messageId,
+        parent: event.message.parent_id || '', text: normalized.text,
+      });
+      if (typeof reply === 'string' && reply.trim()) {
+        await runtime.sendInfoCardMessage({ chatId: normalized.chatId, replyToMessageId: normalized.messageId, text: reply });
+        return;
+      }
+    }
   }
 
   const workspaceContext = await runtime.resolveWorkspaceContext(normalized, {

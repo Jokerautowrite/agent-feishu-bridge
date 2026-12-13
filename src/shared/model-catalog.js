@@ -14,13 +14,19 @@ const GPT_6_ASTRA_REASONING_EFFORTS = Object.freeze([
   "max",
 ]);
 
-function extractModelCatalogFromListResponse(response) {
+function extractModelCatalogFromListResponse(response, cachedModels = []) {
   const candidates = Array.isArray(response?.result?.data)
     ? response.result.data
     : Array.isArray(response?.data)
       ? response.data
       : [];
-  return normalizeModelCatalog(candidates);
+  // A provider listing only IDs is not revoking previously advertised levels.
+  // Match the full route, never a same-named model on another provider.
+  const prior = new Map((cachedModels || []).map((item) => [item.model, item.supportedReasoningEfforts]));
+  return normalizeModelCatalog(candidates.map((item) => {
+    const known = item?.effortsInferred && prior.get(item.model);
+    return Array.isArray(known) ? { ...item, supportedReasoningEfforts: known } : item;
+  }));
 }
 
 function resolveEffectiveModelForEffort(models, currentModel) {
@@ -93,9 +99,7 @@ function normalizeModelCatalog(models) {
       continue;
     }
     seen.add(dedupeKey);
-    const declaredReasoningEfforts = normalizeReasoningEfforts(
-      model.supportedReasoningEfforts || model.supported_reasoning_efforts
-    );
+    const declaredReasoningEfforts = normalizeReasoningEfforts(reasoningLevels(model));
     normalized.push({
       id,
       model: normalizedModel,
@@ -104,7 +108,7 @@ function normalizeModelCatalog(models) {
         normalizedModel,
         declaredReasoningEfforts
       ),
-      defaultReasoningEffort: normalizeText(model.defaultReasoningEffort || model.default_reasoning_effort),
+      defaultReasoningEffort: normalizeText(model.defaultReasoningEffort || model.default_reasoning_effort || model.default_reasoning_level),
       isDefault: !!(model.isDefault || model.is_default),
     });
   }
@@ -128,6 +132,13 @@ function extendReasoningEffortsForModel(model, efforts) {
   return efforts;
 }
 
+function reasoningLevels(model) {
+  return model?.supportedReasoningEfforts
+    ?? model?.supported_reasoning_efforts
+    ?? model?.reasoning_levels
+    ?? model?.supported_reasoning_levels;
+}
+
 function normalizeReasoningEfforts(efforts) {
   if (!Array.isArray(efforts)) {
     return [];
@@ -138,7 +149,7 @@ function normalizeReasoningEfforts(efforts) {
     const normalized = normalizeText(
       typeof effort === "string"
         ? effort
-        : effort?.reasoningEffort || effort?.reasoning_effort
+        : effort?.reasoningEffort || effort?.reasoning_effort || effort?.effort || effort?.value
     );
     if (!normalized) {
       continue;
@@ -200,6 +211,8 @@ module.exports = {
   parseOpenCodeXModelCatalog,
   findModelByQuery,
   normalizeModelCatalog,
+  normalizeReasoningEfforts,
+  reasoningLevels,
   normalizeText,
   resolveEffectiveModelForEffort,
 };

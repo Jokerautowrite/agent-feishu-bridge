@@ -20,6 +20,7 @@ const {
   normalizeText,
   resolveEffectiveModelForEffort,
 } = require("../../shared/model-catalog");
+const { policyCatalog } = require("../../shared/model-policy");
 const {
   classifyLocalAttachment,
   inferFeishuFileType,
@@ -901,7 +902,7 @@ function applyDefaultCodexParamsOnBind(runtime, bindingKey, workspaceRoot) {
     return;
   }
 
-  const availableCatalog = runtime.sessionStore.getAvailableModelCatalog();
+  const availableCatalog = policyCatalog(runtime.sessionStore, runtime.config);
   const availableModels = Array.isArray(availableCatalog?.models) ? availableCatalog.models : [];
   const validatedDefaults = validateDefaultCodexParamsConfig(runtime, availableModels);
   const defaultModel = validatedDefaults.model;
@@ -1050,7 +1051,7 @@ async function loadAvailableModelsForSetting(runtime, normalized, { settingType 
 }
 
 async function loadAvailableModels(runtime, { forceRefresh = false } = {}) {
-  const cached = runtime.sessionStore.getAvailableModelCatalog();
+  const cached = policyCatalog(runtime.sessionStore, runtime.config);
   const ttlMs = Number(runtime.config?.modelCatalogTtlMs ?? 5 * 60 * 1000);
   const cacheAgeMs = cached?.updatedAt
     ? Date.now() - Date.parse(cached.updatedAt)
@@ -1098,7 +1099,7 @@ async function refreshAvailableModelCatalog(runtime, { forceRefresh, cached }) {
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
     }
-    const models = extractModelCatalogFromListResponse(response);
+    const models = extractModelCatalogFromListResponse(response, cached?.models);
     if (!models.length) {
       if (cached?.models?.length) {
         return {

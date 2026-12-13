@@ -8,6 +8,7 @@ const {
   buildProviderSpawnArgs,
   normalizeProviders,
 } = require("../src/infra/codex/provider-router");
+const { restrictModels } = require("../src/shared/model-policy");
 
 function loadProviderConfig() {
   const file = process.env.AGENT_BRIDGE_CODEX_PROVIDERS_FILE
@@ -73,6 +74,8 @@ async function main() {
     logLevel: "quiet",
   });
 
+  const allowedModels = (process.env.AGENT_BRIDGE_ALLOWED_MODELS || "").split(",").map(s => s.trim()).filter(Boolean);
+  restrictModels(router, { allowedModels, defaultCodexModel: cfg.defaultModel }, { getAvailableModelCatalog: () => null });
   await router.connect();
   const catalog = await router.listModels();
   const ids = catalog.result.data.map((item) => item.id);
@@ -87,6 +90,7 @@ async function main() {
       .filter(Boolean)
   );
   assert.ok(ids.length > 0, "catalog should contain live provider models");
+  if (allowedModels.length) assert.deepEqual(ids, allowedModels);
   assert.equal(new Set(ids).size, ids.length, "catalog ids should be unique");
   for (const id of ids) {
     const provider = id.split("/")[0];
@@ -95,7 +99,7 @@ async function main() {
       `catalog id has unknown or undeclared provider: ${id}`
     );
   }
-  assert.ok(ids.includes("deepseek/deepseek-flash"));
+  if (!allowedModels.length && cfg.providers.deepseek?.models.includes("deepseek-flash")) assert.ok(ids.includes("deepseek/deepseek-flash"));
   assert.equal(
     ids.some((id) => id.startsWith("magpie/5yuan/")
       || id.startsWith("magpie/5yuan-claude/")
@@ -110,7 +114,7 @@ async function main() {
     "image generation models must not appear in the chat model catalog"
   );
   assert.equal(
-    ids.some((id) => /^magpie\/group\/role-(coder|brain|reviewer|free|vision)$/.test(id)),
+    ids.some((id) => /^magpie\/group\/role-(fast|brain|reviewer|free|vision)$/.test(id)),
     false,
     "catalog must not expose retired Magpie role models"
   );
@@ -124,7 +128,7 @@ async function main() {
   // Keep catalog correctness independent from third-party chat availability.
   // External models can be temporarily unavailable; that must not mask a
   // catalog regression or make this fixture flaky.
-  if (process.env.CODEX_PROVIDER_ROUTER_SKIP_LIVE_TURN === "1") {
+  if (process.env.CODEX_PROVIDER_ROUTER_LIVE_TURN !== "1" || process.env.CODEX_PROVIDER_ROUTER_SKIP_LIVE_TURN === "1") {
     console.log("Codex provider router live fixtures ok (catalog only)");
     process.exit(0);
   }
@@ -134,6 +138,7 @@ async function main() {
     { model: "5yuan-gemini/gemini-3.8-flash", label: "5yuan-gemini" },
   ];
   for (const item of cases) {
+    if (!ids.includes(item.model)) continue;
     const thread = await router.startThread({ cwd: "/tmp", model: item.model });
     const threadId = thread?.result?.thread?.id || thread?.result?.threadId;
     assert.ok(threadId, `thread/start returned no id for ${item.label}`);

@@ -43,6 +43,7 @@ function readCodexProvidersConfig() {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     return {
       providers: raw && typeof raw.providers === "object" ? raw.providers : null,
+      resumeAliases: raw.resumeAliases,
       default: typeof raw.default === "string" ? raw.default.trim() : "",
       defaultModel: typeof raw.defaultModel === "string" ? raw.defaultModel.trim() : "",
       file,
@@ -66,6 +67,7 @@ function readConfig() {
     codexDefaultProvider: providerConfig.default,
     codexDefaultModel: providerConfig.defaultModel,
     codexProvidersFile: providerConfig.file,
+    codexResumeAliases: providerConfig.resumeAliases,
     workspaceAllowlist: readListEnv(readCompatEnv("CODEX_IM_WORKSPACE_ALLOWLIST")),
     defaultProjectsRoot: readEnv("CODEX_IM_PROJECTS_ROOT")
       || path.join(os.homedir(), "projects"),
@@ -88,6 +90,7 @@ function readConfig() {
     codexCommand: readEnv("CODEX_IM_CODEX_COMMAND"),
     codexAppServerProfile: readEnv("CODEX_IM_CODEX_APP_SERVER_PROFILE"),
     defaultCodexModel: providerConfig.defaultModel || readEnv("CODEX_IM_DEFAULT_CODEX_MODEL"),
+    allowedModels: readListEnv("AGENT_BRIDGE_ALLOWED_MODELS"),
     extraCodexModels: readListEnv(readCompatEnv("AGENT_BRIDGE_EXTRA_CODEX_MODELS")),
     modelDisplayPrefix: readEnv("AGENT_BRIDGE_MODEL_DISPLAY_PREFIX"),
     defaultCodexEffort: readEnv("CODEX_IM_DEFAULT_CODEX_EFFORT"),

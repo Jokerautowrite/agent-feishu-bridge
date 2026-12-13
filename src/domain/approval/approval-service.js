@@ -97,11 +97,12 @@ function resolveApprovalPromptContext(runtime, threadId, normalized = null) {
   const bindingContext = bindingKey
     ? runtime.pendingChatContextByBindingKey.get(bindingKey) || null
     : null;
+  const goalContext = runtime.goalReplyContextByThreadId?.get(threadId);
 
   return {
-    chatId: normalized?.chatId || existing?.chatId || bindingContext?.chatId || "",
-    replyToMessageId: normalized?.messageId || existing?.messageId || bindingContext?.messageId || "",
-    threadKey: normalized?.threadKey || existing?.threadKey || bindingContext?.threadKey || "",
+    chatId: normalized?.chatId || existing?.chatId || goalContext?.chatId || bindingContext?.chatId || "",
+    replyToMessageId: normalized?.messageId || existing?.messageId || (goalContext ? "" : bindingContext?.messageId) || "",
+    threadKey: normalized?.threadKey || existing?.threadKey || (goalContext || bindingContext)?.threadKey || "",
   };
 }
 

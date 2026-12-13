@@ -1,4 +1,5 @@
 const fs = require("fs");
+const { normalizeReasoningEfforts, reasoningLevels } = require("../../shared/model-catalog");
 const { CodexRpcClient } = require("./rpc-client");
 const codexMessageUtils = require("./message-utils");
 
@@ -16,11 +17,13 @@ const NON_CHAT_MODEL_RE = /(?:^|[-_/])(?:gpt-image|dall-e|stable-diffusion|flux|
 // 不是 codex-providers.json 中声明的 provider。放进模型选择器会生成
 // 无法稳定归属的 `provider/model`，所以统一从目录中剔除。
 const INTERNAL_AUTO_MODEL_RE = /(?:^|\/)(?:auto\/|group\/auto-)/i;
+const RETIRED_MAGPIE_MODEL_RE = /^magpie\/group\/role-(?:fast|brain|reviewer|free|vision)$/i;
 
 class CodexProviderRouter {
   constructor(options = {}) {
     const {
       providers = {},
+      resumeAliases = {},
       defaultProvider = "",
       defaultModel = "",
       logLevel = "normal",
@@ -32,6 +35,15 @@ class CodexProviderRouter {
 
     this.providers = normalizeProviders(providers);
     this.providerNames = Object.keys(this.providers);
+    // A saved chat is bound to its original provider *name*. Compatibility
+    // names can only reuse a configured destination, never an old endpoint.
+    this.resumeAliases = new Map();
+    for (const [alias, target] of Object.entries(resumeAliases || {})) {
+      if (!PROVIDER_NAME_RE.test(alias) || alias in this.providers || !this.providerNames.includes(target)) {
+        throw new Error("Invalid provider resume alias");
+      }
+      this.resumeAliases.set(alias, target);
+    }
     if (!this.providerNames.length) {
       throw new Error("CodexProviderRouter requires at least one provider");
     }
@@ -80,11 +92,12 @@ class CodexProviderRouter {
   }
 
   async ensureClient(provider) {
-    const name = this.providers[provider] ? provider : this.defaultProvider;
+    const name = this.providerNames.includes(provider) || this.resumeAliases.has(provider)
+      ? provider : this.defaultProvider;
     if (this.clients.has(name)) {
       return this.clients.get(name);
     }
-    const spec = this.providers[name];
+    const spec = this.providers[this.resumeAliases.get(name) || name];
     const client = new CodexRpcClient({
       ...this.clientOptions,
       modelDisplayPrefix: "",
@@ -132,7 +145,7 @@ class CodexProviderRouter {
   }
 
   resolveSelection(model) {
-    const normalized = normalizeNonEmptyString(model);
+    const normalized = normalizeNonEmptyString(model) || this.defaultModel;
     if (normalized) {
       const slash = normalized.indexOf("/");
       if (slash > 0) {
@@ -141,21 +154,32 @@ class CodexProviderRouter {
         if (this.providers[provider] && bare) {
           return { provider, model: bare, qualified: true };
         }
+        if (bare && this.isMagpieRoute(normalized)) {
+          return { provider: "magpie", model: normalized, qualified: true };
+        }
       }
     }
     return {
       provider: this.defaultProvider,
-      model: normalized || this.defaultModel,
+      model: normalized,
       qualified: false,
     };
   }
 
+  isMagpieRoute(model) {
+    const slash = model.indexOf("/");
+    if (slash <= 0) return false;
+    const prefix = model.slice(0, slash + 1);
+    return Boolean(this.providers.magpie?.models.some((item) => item.startsWith(prefix)));
+  }
+
   providerForThread(threadId, model) {
     const selection = this.resolveSelection(model);
-    if (selection.qualified) {
-      return selection;
-    }
     const known = threadId ? this.threadProvider.get(threadId) : "";
+    if (known && this.resumeAliases.get(known) === selection.provider) {
+      return { ...selection, provider: known };
+    }
+    if (selection.qualified) return selection;
     if (known) {
       return { provider: known, model: selection.model, qualified: false };
     }
@@ -165,7 +189,7 @@ class CodexProviderRouter {
   async startThread({ cwd, model = null } = {}) {
     const selection = this.resolveSelection(model);
     const client = await this.ensureClient(selection.provider);
-    const response = await client.startThread({ cwd });
+    const response = await client.startThread({ cwd, model: selection.model || null });
     const threadId = codexMessageUtils.extractThreadId(response);
     if (threadId) {
       this.threadProvider.set(threadId, selection.provider);
@@ -180,8 +204,19 @@ class CodexProviderRouter {
     }
     const selection = this.providerForThread(normalizedThreadId, model);
     const client = await this.ensureClient(selection.provider);
-    const response = await client.resumeThread({ threadId: normalizedThreadId, model: selection.model });
-    this.threadProvider.set(normalizedThreadId, selection.provider);
+    const params = { threadId: normalizedThreadId, model: selection.model };
+    let response;
+    let provider = selection.provider;
+    try {
+      response = await client.resumeThread(params);
+    } catch (error) {
+      // Retry only a rejected resume, never a turn or a transport failure.
+      const alias = /This chat uses (?:model provider [“"])?([A-Za-z0-9_-]+)(?:[”"]|, but your current provider is )/.exec(error.message || "")?.[1];
+      if (!alias || this.resumeAliases.get(alias) !== provider) throw error;
+      provider = alias;
+      response = await (await this.ensureClient(alias)).resumeThread(params);
+    }
+    this.threadProvider.set(normalizedThreadId, provider);
     return response;
   }
 
@@ -246,8 +281,12 @@ class CodexProviderRouter {
             defaultQualified,
             timeoutMs: this.modelDiscoveryTimeoutMs,
           });
-          if (live.length) {
-            return live;
+          const routable = provider === "magpie"
+            ? live.filter(({ model }) => model.startsWith("magpie/")
+              || this.providers[model.split("/")[0]] || this.isMagpieRoute(model))
+            : live;
+          if (routable.length) {
+            return routable;
           }
           console.warn(
             `[codex-im] model discovery returned no models for ${provider}; using configured fallback`
@@ -296,6 +335,7 @@ function createCodexClient(options = {}) {
       ...options,
       providers,
       defaultProvider: options.codexDefaultProvider || "",
+      resumeAliases: options.codexResumeAliases,
       defaultModel: options.defaultCodexModel || "",
     });
   }
@@ -399,12 +439,15 @@ function buildConfiguredCatalog(provider, models, defaultQualified) {
       if (!normalized || isInternalAutoModelId(normalized)) {
         return null;
       }
-      const qualified = `${provider}/${normalized}`;
+      const qualified = shouldKeepPublishedQualifier(provider, normalized)
+        ? normalized
+        : `${provider}/${normalized}`;
       return {
         id: qualified,
         model: qualified,
         displayName: qualified,
         isDefault: qualified === defaultQualified,
+        effortsInferred: true,
         supportedReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
       };
     })
@@ -429,12 +472,16 @@ function normalizeDiscoveredModel(provider, entry, defaultQualified) {
   const qualified = shouldKeepPublishedQualifier(provider, modelId)
     ? modelId
     : `${provider}/${modelId}`;
+  const levels = reasoningLevels(entry);
   return {
     id: qualified,
     model: qualified,
     displayName: normalizeNonEmptyString(entry?.display_name || entry?.displayName) || qualified,
     isDefault: qualified === defaultQualified,
-    supportedReasoningEfforts: extractReasoningEfforts(entry),
+    effortsInferred: !Array.isArray(levels),
+    supportedReasoningEfforts: Array.isArray(levels)
+      ? normalizeReasoningEfforts(levels)
+      : [...DEFAULT_REASONING_EFFORTS],
     defaultReasoningEffort: normalizeNonEmptyString(
       entry?.default_reasoning_effort
       || entry?.default_reasoning_level
@@ -463,7 +510,7 @@ function isChatModelId(modelId) {
   if (!normalized) {
     return false;
   }
-  if (isInternalAutoModelId(normalized)) {
+  if (isInternalAutoModelId(normalized) || RETIRED_MAGPIE_MODEL_RE.test(normalized)) {
     return false;
   }
   const bare = normalized.split("/").pop() || normalized;
@@ -472,32 +519,6 @@ function isChatModelId(modelId) {
 
 function isInternalAutoModelId(modelId) {
   return INTERNAL_AUTO_MODEL_RE.test(normalizeNonEmptyString(modelId));
-}
-
-function extractReasoningEfforts(entry) {
-  const raw = entry?.supportedReasoningEfforts
-    ?? entry?.supported_reasoning_efforts
-    ?? entry?.reasoning_levels
-    ?? entry?.supported_reasoning_levels;
-  if (!Array.isArray(raw)) {
-    return [...DEFAULT_REASONING_EFFORTS];
-  }
-  const efforts = [];
-  const seen = new Set();
-  for (const item of raw) {
-    const effort = normalizeNonEmptyString(
-      typeof item === "string"
-        ? item
-        : item?.effort || item?.value || item?.reasoningEffort || item?.reasoning_effort
-    );
-    const key = effort.toLowerCase();
-    if (!effort || seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    efforts.push(effort);
-  }
-  return efforts;
 }
 
 function readProviderApiKey(spec) {

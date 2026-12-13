@@ -32,6 +32,7 @@ function normalizeFeishuTextEvent(event, config) {
     chatId: message.chat_id || "",
     threadKey: message.root_id || "",
     senderId: sender?.sender_id?.open_id || sender?.sender_id?.user_id || "",
+    senderOpenId: sender.sender_type === "user" ? sender.sender_id?.open_id || "" : "",
     chatType: normalizeIdentifier(message.chat_type),
     mentions,
     messageId: message.message_id || "",
@@ -513,6 +514,7 @@ function dedupeStrings(values) {
 
 function parseCommand(text) {
   const normalized = text.trim().toLowerCase();
+  if (/^\/(?:codex\s+)?goal(?:\s|$)/.test(normalized)) return "goal";
 
   // 命令前缀：通用 / 前缀优先（/bind 等），兼容旧用户 /codex、/claude、/opencode
   const COMMAND_PREFIXES = [

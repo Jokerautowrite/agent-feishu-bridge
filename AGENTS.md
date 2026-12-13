@@ -46,6 +46,8 @@ Out of scope:
 
 ## Architecture Rule
 
+`CODEX_IM_PRIVATE_TEXT_HOOK` optionally points to a trusted absolute CommonJS module outside the repo. Its async function receives `{sender, chat, message, parent, text}` only for administrator direct text after built-in commands. Return a nonempty reply string to consume the message; otherwise normal dispatch continues. No extension is loaded by default.
+
 Design every new capability as either public core or extension-facing surface:
 
 - Public core: generic Feishu/Codex behavior that any user could need.

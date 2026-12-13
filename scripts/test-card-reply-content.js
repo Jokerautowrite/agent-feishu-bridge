@@ -107,6 +107,8 @@ async function testCompletedSnapshotPromotesPreviousTextToProcessPanel() {
 
 async function testReplyCardsUseCapturedRequestModel() {
   const runtime = createRuntime();
+  assert.equal(resolveReplyCardEffort(runtime, { threadId: "unbound" }), "",
+    "do not report the bind-time default as the actual effort of an unknown turn");
   runtime.bindingKeyByThreadId.set("thread-model", "binding-model");
   runtime.workspaceRootByThreadId.set("thread-model", "/workspace/model");
   runtime.getCodexParamsForWorkspace = () => ({ model: "gpt-5.6-sol", effort: "xhigh" });

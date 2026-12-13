@@ -1,4 +1,5 @@
 const { normalizeWorkspacePath } = require("../shared/workspace-paths");
+const { handleGoalCommand } = require("./goal-command");
 const {
   PANEL_ACTION_CONFIG,
   THREAD_ACTION_CONFIG,
@@ -132,6 +133,10 @@ const WORKSPACE_CARD_ACTIONS = {
 };
 
 async function dispatchTextCommand(runtime, normalized) {
+  if (normalized.command === "goal") {
+    await handleGoalCommand(runtime, normalized);
+    return true;
+  }
   const handlerMethod = TEXT_COMMAND_HANDLER_METHODS[normalized.command];
   if (!handlerMethod || typeof runtime[handlerMethod] !== "function") {
     return false;
