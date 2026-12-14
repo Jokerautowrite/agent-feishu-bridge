@@ -427,6 +427,7 @@ function resolveBackendDisplayName(runtime) {
     opencode: "OpenCode",
     claude: "Claude",
     chuang: "Chuang",
+    "chuang-os": "Chuang OS",
     openclaw: "OpenClaw",
     hermes: "Hermes Agent",
     grok: "Grok",

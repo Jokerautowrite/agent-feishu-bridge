@@ -418,6 +418,7 @@ function resolveAgentMeta(backend) {
     opencode: { name: "OpenCode", icon: "⚡" },
     claude: { name: "Claude", icon: "🧠" },
     chuang: { name: "Chuang", icon: "🛰️" },
+    "chuang-os": { name: "Chuang OS", icon: "🚀" },
     openclaw: { name: "OpenClaw", icon: "🦞" },
     hermes: { name: "Hermes Agent", icon: "🪽" },
     grok: { name: "Grok", icon: "✕" },
@@ -429,7 +430,7 @@ function resolveAgentMeta(backend) {
 function buildAgentLine(backend) {
   const meta = resolveAgentMeta(backend);
   if (meta.unknown) {
-    return `**${meta.icon} 当前智能体**：未识别（标识：${escapeCardMarkdown(meta.name)}）\n仅支持 codex / opencode / claude / chuang / openclaw / hermes / grok / gemini`;
+    return `**${meta.icon} 当前智能体**：未识别（标识：${escapeCardMarkdown(meta.name)}）\n仅支持 codex / opencode / claude / chuang / chuang-os / openclaw / hermes / grok / gemini`;
   }
   return `**${meta.icon} 当前智能体**：${meta.name} 桥`;
 }

@@ -8,7 +8,7 @@ const {
   resolveConfiguredBackend,
 } = require("../src/infra/backend-registry");
 
-const expected = ["codex", "opencode", "claude", "chuang", "openclaw", "hermes", "grok", "gemini"];
+const expected = ["codex", "opencode", "claude", "chuang", "chuang-os", "openclaw", "hermes", "grok", "gemini"];
 assert.deepStrictEqual(listSupportedBackends(), expected);
 for (const backend of expected) {
   assert.strictEqual(typeof loadBackendClient(backend), "function", `${backend} must expose a client`);
@@ -24,6 +24,11 @@ assert.deepStrictEqual(getBackendCapabilities("codex"), {
 });
 assert.deepStrictEqual(getBackendCapabilities("chuang"), {
   modelCatalogSource: "chuang-app-server",
+  opencodexModelFallback: false,
+});
+assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "chuang-os" }), "chuang-os");
+assert.deepStrictEqual(getBackendCapabilities("chuang-os"), {
+  modelCatalogSource: "chuang-os-app-server",
   opencodexModelFallback: false,
 });
 assert.deepStrictEqual(getBackendCapabilities("claude"), {

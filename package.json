@@ -74,6 +74,7 @@
     "test:directives": "node ./scripts/test-outbound-directives.js",
     "test:command-docs": "node ./scripts/test-command-docs.js",
     "test:backend-registry": "node ./scripts/test-backend-registry.js",
+    "test:chuang-os-adapter": "node ./scripts/test-chuang-os-adapter.js",
     "test:codex-model-prefix": "node ./scripts/test-codex-model-prefix.js",
     "test:bridge-message-context": "node ./scripts/test-bridge-message-context.js",
     "test:openclaw-adapter": "node ./scripts/test-openclaw-adapter.js",

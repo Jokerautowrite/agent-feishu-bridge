@@ -20,6 +20,11 @@ const BACKENDS = Object.freeze({
     exportName: "ChuangRpcClient",
     modelCatalogSource: "chuang-app-server",
   },
+  "chuang-os": {
+    modulePath: "./chuang-os/rpc-client",
+    exportName: "ChuangOsRpcClient",
+    modelCatalogSource: "chuang-os-app-server",
+  },
   openclaw: {
     modulePath: "./openclaw/rpc-client",
     exportName: "OpenClawRpcClient",
