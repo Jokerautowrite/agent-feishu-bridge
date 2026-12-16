@@ -29,9 +29,12 @@ async function main() {
   const receivedRequests = [];
   let serverSocket = null;
   let allowConnectCount = 0;
+  const activeSockets = new Set();
 
   const server = net.createServer((sock) => {
     serverSocket = sock;
+    activeSockets.add(sock);
+    sock.on("close", () => activeSockets.delete(sock));
     allowConnectCount += 1;
     let buf = "";
     sock.on("data", (chunk) => {
@@ -167,6 +170,12 @@ async function main() {
 
   } finally {
     client?.close();
+    for (const sock of activeSockets) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    server.closeAllConnections?.();
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
