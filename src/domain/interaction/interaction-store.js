@@ -55,7 +55,7 @@ class InteractionStore {
   expire() {
     for (const entry of this.entries.values()) {
       // An in-flight POST is bounded by adapter timeout; do not expire mid-submit.
-      if (WAITING.has(entry.state) && entry.state !== "submitting" && entry.expiresAt <= this.now()) {
+      if (!entry.timer && WAITING.has(entry.state) && entry.state !== "submitting" && entry.expiresAt <= this.now()) {
         entry.state = "expired";
       }
     }
@@ -88,7 +88,7 @@ class InteractionStore {
     if (!entry) throw Error("interaction missing or restarted");
     if (entry.chatId !== context.chatId || !entry.messageId || entry.messageId !== context.messageId
       || !context.senderIds?.includes(entry.senderId)) throw Error("interaction context mismatch");
-    if (entry.state !== "pending") throw Error(`interaction ${entry.state}`);
+    if (entry.state !== "pending" || this.now() >= entry.expiresAt) throw Error(`interaction ${entry.state}`);
     const answer = validateAnswer(entry.request, response);
     if (typeof resolve !== "function") throw Error("interaction backend unsupported");
     // Claim before the first await: independent requests are concurrent, same request is not.
@@ -123,11 +123,21 @@ function validateAnswer(request, response) {
       || typeof text !== "string" || text.length > 4000 || (text && !q.allowCustom)) {
       throw Error("invalid interaction answer");
     }
-    const count = selected.length + (text.trim() ? 1 : 0);
-    if (!count || (!q.multiple && count !== 1)) throw Error("invalid interaction answer cardinality");
+    // A note supplements a choice; it is not a second selection.
+    if (!selected.length && !text.trim()) {
+      throw Object.assign(Error("invalid interaction answer: empty"), { missingQuestion: index + 1 });
+    }
+    if (!q.multiple && selected.length > 1) throw Error("invalid interaction answer cardinality");
     return { selected: [...selected], text: text.trim() };
   });
   return { answers };
 }
 
-module.exports = { InteractionStore, validateAnswer };
+// Keep the preview and the backend's single answer in sync.
+function formatQuestionAnswer(question, answer) {
+  const choice = answer.selected.map(id => question.options.find(option => option.id === id).label).join("、");
+  if (!choice || !answer.text) return choice || answer.text;
+  return choice + "\n补充：" + answer.text;
+}
+
+module.exports = { InteractionStore, validateAnswer, formatQuestionAnswer };

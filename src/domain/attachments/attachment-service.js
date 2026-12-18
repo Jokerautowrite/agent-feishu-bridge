@@ -1,3 +1,4 @@
+const { privateTasks } = require("../interaction/task-progress");
 const fs = require("fs");
 const path = require("path");
 const { formatFailureText } = require("../../shared/error-text");
@@ -23,7 +24,9 @@ async function prepareAttachmentMessage(runtime, normalized, { workspaceRoot = "
 
   try {
     const downloaded = [];
-    for (const attachment of pendingAttachments) {
+    for (const original of pendingAttachments) {
+      const attachment = privateTasks(runtime, normalized.chatId, normalized.chatType) && original.resourceType === "media"
+        ? { ...original, kind: "video", resourceType: "file" } : original;
       const filePath = buildAttachmentCachePath(runtime.config, normalized, attachment);
       const result = await runtime.requireFeishuAdapter().downloadMessageResource({
         messageId: normalized.messageId,
@@ -205,6 +208,7 @@ function buildAttachmentSystemNotes(downloaded) {
     if (attachment.kind === "audio") {
       lines.push("Transcription: not configured in this bridge version.");
     }
+    if (attachment.kind === "video") lines.push("Inspect this local video with media tools before describing it. It is not a native video input.");
     if (attachment.textPreview) {
       lines.push("", "Text preview:", attachment.textPreview);
     }
@@ -223,6 +227,7 @@ function normalizeUserAttachmentText(text, downloaded) {
     }
     return "Please inspect this image.";
   }
+  if (downloaded.some(attachment => attachment.kind === "video")) return "Please inspect this video.";
   if (downloaded.some((attachment) => attachment.kind === "audio")) {
     return "Please process this audio attachment.";
   }

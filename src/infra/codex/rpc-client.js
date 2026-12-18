@@ -28,6 +28,7 @@ class CodexRpcClient {
   }) {
     this.endpoint = endpoint;
     this.env = env;
+    this.detailedSummary = env.AGENT_BRIDGE_CODEX_REASONING_SUMMARY === "detailed";
     this.codexCommand = codexCommand || resolveDefaultCodexCommand(env);
     this.appServerProfile = normalizeNonEmptyString(appServerProfile);
     this.spawnArgs = normalizeSpawnArgs(spawnArgs);
@@ -261,6 +262,7 @@ class CodexRpcClient {
           input,
           model: toBackendModel(model, this.modelDisplayPrefix),
           effort,
+          detailedSummary: this.detailedSummary,
           accessMode,
           workspaceRoot,
         })
@@ -310,6 +312,9 @@ class CodexRpcClient {
     if (normalizedModel) {
       params.model = toBackendModel(normalizedModel, this.modelDisplayPrefix);
     }
+    if (this.detailedSummary) {
+      params.config = { ...params.config, model_supports_reasoning_summaries: true };
+    }
     return this.sendRequest("thread/start", params);
   }
 
@@ -322,6 +327,9 @@ class CodexRpcClient {
     const normalizedModel = normalizeNonEmptyString(model);
     if (normalizedModel) {
       params.model = toBackendModel(normalizedModel, this.modelDisplayPrefix);
+    }
+    if (this.detailedSummary) {
+      params.config = { ...params.config, model_supports_reasoning_summaries: true };
     }
     return this.sendRequest("thread/resume", params);
   }
@@ -772,7 +780,7 @@ function formatError(error) {
   return String(error);
 }
 
-function buildTurnStartParams({ threadId, input, model, effort, accessMode, workspaceRoot }) {
+function buildTurnStartParams({ threadId, input, model, effort, detailedSummary, accessMode, workspaceRoot }) {
   const params = { threadId, input };
   const normalizedModel = normalizeNonEmptyString(model);
   const normalizedEffort = normalizeNonEmptyString(effort);
@@ -783,6 +791,9 @@ function buildTurnStartParams({ threadId, input, model, effort, accessMode, work
   }
   if (normalizedEffort) {
     params.effort = normalizedEffort;
+  }
+  if (detailedSummary && normalizedAccessMode !== "group-readonly" && normalizedEffort !== "none") {
+    params.summary = "detailed";
   }
   if (normalizedAccessMode) {
     params.accessMode = normalizedAccessMode;

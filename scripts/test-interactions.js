@@ -101,11 +101,22 @@ async function main() {
     { selected: ["o1"], text: "" }, { selected: ["o0", "o1"], text: "" },
     { selected: [], text: "typed answer" },
   ] });
+  const { validateAnswer, formatQuestionAnswer } = require("../src/domain/interaction/interaction-store");
+  for (const [fields, expected] of [
+    [{ q0: "o1" }, "B"],
+    [{ q0: "", q0_text: "自定义" }, "自定义"],
+    [{ q0: "o1", q0_text: "  先列结论  " }, "B\n补充：先列结论"],
+    [{ q0: "o1", q0_text: "   " }, "B"],
+  ]) {
+    const payload = readInteractionForm(question.request, { ...form, ...fields });
+    const checked = validateAnswer(question.request, payload);
+    assert.equal(formatQuestionAnswer(question.request.questions[0], checked.answers[0]), expected);
+  }
   const questionCard = JSON.stringify(buildInteractionCard(question));
   for (const tag of ["select_static", "multi_select_static", "input", "form_submit"]) assert(questionCard.includes(tag));
   for (const invalid of [
     { ...form, q0: ["o0", "o1"] }, { ...form, q0: "forged" },
-    { ...form, q0_text: "both-choice-and-text" }, { ...form, q1_text: "custom-not-supported" },
+    { ...form, q0: ["o0", "o1"], q0_text: "two choices" }, { ...form, q1_text: "custom-not-supported" },
     { ...form, q1: ["o0", "o0"] }, { ...form, q2_text: "" },
     { ...form, q0: { value: "o0" } },
   ]) await assert.rejects(store.submit(question.id, callback, readInteractionForm(question.request, invalid), resolve), /answer/);

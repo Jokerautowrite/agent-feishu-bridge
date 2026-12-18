@@ -1,9 +1,16 @@
+const flow = require("../domain/interaction/card-flow");
+const { openCodeInteraction } = require("../infra/opencode/interaction-adapter");
+const { nativeInteraction, kinds } = require("../infra/codex/interaction-adapter");
+const { privateTasks, trackProgress } = require("../domain/interaction/task-progress");
+const { taskUpdate } = require("../infra/codex/task-events");
 const codexMessageUtils = require("../infra/codex/message-utils");
 const attachmentDirectives = require("../domain/attachments/outbound-directive-service");
 const { formatFailureText } = require("../shared/error-text");
+const { turnCacheUsage } = require("../shared/cache-usage");
 
 const MAX_TURN_FAILURE_CACHE_ENTRIES = 500;
-const MAX_REASONING_SUMMARY_LENGTH = 2400;
+const MAX_REASONING_SUMMARY_LENGTH = 12000;
+const MAX_PAGED_SUMMARY_LENGTH = 32768;
 const reasoningDeltaTextByTraceEntry = new WeakMap();
 const TURN_PROGRESS_METHODS = new Set([
   "item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta",
@@ -78,6 +85,16 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
       runtime.pendingChatContextByThreadId.set(id, { ...route });
     }
   }
+  // 小创只将当前轮次的公开摘要送入卡片；丢弃结算后迟到或明显串轮的片段。
+  if (process.env.AGENT_BRIDGE_BACKEND === "chuang-os" && message?.method === "item/reasoning/summaryTextDelta") {
+    const params = message.params || {};
+    const threadId = String(params.threadId || "").trim();
+    const turnId = String(params.turnId || params.turn?.id || "").trim();
+    const activeTurnId = threadId ? runtime.activeTurnIdByThreadId.get(threadId) : "";
+    if (!threadId || !turnId || typeof params.delta !== "string"
+      || runtime.settlingTurnByThreadId?.has(threadId)
+      || (activeTurnId && activeTurnId !== turnId)) return;
+  }
   // 迟到 / 串轮的旧 turn 终态（完成/失败/取消/流断开）：
   // 一旦与本窗口当前 run 的 turn 不一致，就整条丢弃——既不投递飞书，
   // 也不清理运行态。否则旧终态会把新 turn 的 pendingChatContext、
@@ -94,6 +111,40 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
     console.log(`[codex-im] codex event ${message.method}`);
   }
 
+  if (runtime.backend === "codex" && message && handleCodexProcessItem(runtime, message)) return;
+  if ((runtime.backend === "codex" || runtime.backend === "opencode") && message?.params) {
+    const { threadId, turnId, requestId } = message.params;
+    const context = runtime.pendingChatContextByThreadId.get(threadId);
+    if (runtime.backend === "opencode" && ["interaction/request", "interaction/resolved"].includes(message.method)) {
+      if (!context?.senderId || !privateTasks(runtime, context.chatId) || !turnId
+        || runtime.activeTurnIdByThreadId.get(threadId) !== turnId || runtime.settlingTurnByThreadId?.has(threadId)) return;
+      if (message.method === "interaction/resolved") {
+        flow.resolveRequest(runtime, threadId, "opencode:" + message.params.kind, requestId, message.params.rejected, turnId);
+      } else {
+        const request = openCodeInteraction(runtime.codex, message.params);
+        if (!request) return;
+        flow.present(runtime, request, context).catch(() => console.error("[bridge] failed to present OpenCode interaction"));
+      }
+      refreshStreamingReplyCardForProgress(runtime, message);
+      return;
+    }
+    if (runtime.backend === "codex" && message.method === "serverRequest/resolved" && runtime.interactions && privateTasks(runtime, context?.chatId)) {
+      flow.resolveRequest(runtime, threadId, message.bridgeProvider || "codex", requestId);
+      refreshStreamingReplyCardForProgress(runtime, message);
+      return;
+    }
+    if (runtime.backend === "codex" && kinds.has(message.method) && message.id != null && privateTasks(runtime, context?.chatId)) {
+      if (!turnId || runtime.activeTurnIdByThreadId.get(threadId) !== turnId
+        || runtime.settlingTurnByThreadId?.has(threadId)) return;
+      const request = nativeInteraction(runtime, message);
+      flow.present(runtime, request, context).catch(() => console.error("[bridge] failed to present interaction"));
+      refreshStreamingReplyCardForProgress(runtime, message);
+      return;
+    }
+    if (runtime.interactions && isTerminalTurnMessage(message)) {
+      flow.closeInteractions(runtime, threadId, turnId || message.params.turn?.id);
+    }
+  }
   rememberTerminalError(runtime, message);
 
   // 上游（5yuantoken.org 等）502/503 时 codex 内部会 Reconnecting n/5 重试。
@@ -125,6 +176,11 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
   codexMessageUtils.trackAssistantDeltaReceipt(runtime.assistantDeltaSeenByRunKey, message);
   const tokenUsageChanged = trackLatestTokenUsage(runtime, message);
   const toolUsageChanged = trackLatestToolUsage(runtime, message);
+  const { threadId: taskThread, turnId: taskTurn } = message?.params || {};
+  const progressChanged = taskTurn && runtime.activeTurnIdByThreadId.get(taskThread) === taskTurn
+    && !runtime.settlingTurnByThreadId?.has(taskThread)
+    && privateTasks(runtime, runtime.pendingChatContextByThreadId.get(taskThread)?.chatId)
+    && trackProgress(runtime, codexMessageUtils.buildRunKey(taskThread, taskTurn), taskUpdate(message, runtime.backend));
   const reasoningTraceChanged = trackLatestReasoningSummary(runtime, message)
     || trackTurnProgressReasoning(runtime, message);
   const progressStepText = extractProgressStepText(message);
@@ -136,7 +192,7 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
   trackRunningTurnStartedAt(runtime, message);
   codexMessageUtils.trackPendingApproval(runtime.pendingApprovalByThreadId, message);
   runtime.pruneRuntimeMapSizes();
-  if (tokenUsageChanged || toolUsageChanged || reasoningTraceChanged) {
+  if (progressChanged || tokenUsageChanged || toolUsageChanged || reasoningTraceChanged) {
     refreshStreamingReplyCardForProgress(runtime, message);
   }
   if (!outbound) {
@@ -160,7 +216,37 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
     });
   }
 
-  runtime.deliverToFeishu(outbound)
+  // Final snapshots can contain attachments. Do not let completion overtake their upload.
+  const mediaKey = codexMessageUtils.buildRunKey(threadId, outbound.payload.turnId);
+  const openCodePrivate = runtime.backend === "opencode" && privateTasks(runtime, context?.chatId);
+  if (openCodePrivate && outbound.type === "im.agent_reply" && outbound.payload.mode === "delta") {
+    const parts = runtime.directiveTails ||= new Map();
+    const [text, tail] = attachmentDirectives.splitDirectiveDelta((parts.get(mediaKey) || "") + outbound.payload.text);
+    if (tail) parts.set(mediaKey, tail); else parts.delete(mediaKey);
+    if (!text) return;
+    outbound.payload.text = text;
+  }
+  let pending = runtime.attachmentDeliveries?.get(mediaKey);
+  if (settlement && runtime.directiveTails?.has(mediaKey)) {
+    const tail = runtime.directiveTails.get(mediaKey);
+    runtime.directiveTails.delete(mediaKey);
+    if (outbound.payload.state === "completed" && !tail.includes("-feishu-send:")) {
+      pending = Promise.resolve(pending).then(() => runtime.deliverToFeishu({
+        type: "im.agent_reply", payload: { ...outbound.payload, text: tail, mode: "delta" },
+      }))
+        .catch(() => console.warn("[bridge] trailing text delivery failed"));
+    }
+  }
+  const delivering = pending && (settlement || (openCodePrivate && outbound.type === "im.agent_reply"))
+    ? pending.then(() => runtime.deliverToFeishu(outbound)) : runtime.deliverToFeishu(outbound);
+  if (outbound.type === "im.agent_reply" && (runtime.backend === "codex" || openCodePrivate)
+    && ((openCodePrivate && pending) || attachmentDirectives.extractSendDirectives(outbound.payload.text).length)) {
+    const queue = runtime.attachmentDeliveries ||= new Map();
+    const completed = Promise.allSettled(openCodePrivate ? [delivering] : [pending, delivering]);
+    queue.set(mediaKey, completed);
+    completed.then(() => { if (queue.get(mediaKey) === completed) queue.delete(mediaKey); });
+  }
+  delivering
     .catch((error) => {
       console.error(`[codex-im] failed to deliver Feishu message: ${error.message}`);
     })
@@ -249,9 +335,14 @@ function trackLatestTokenUsage(runtime, message) {
   if (!threadId || !usage || typeof usage !== "object") {
     return false;
   }
+  const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
+  const turnId = extractMessageTurnId(message) || activeTurnId;
+  if (activeTurnId && turnId !== activeTurnId) return false;
   const previous = runtime.latestTokenUsageByThreadId.get(threadId);
-  const changed = JSON.stringify(previous) !== JSON.stringify(usage);
-  runtime.latestTokenUsageByThreadId.set(threadId, usage);
+  const turnCache = turnCacheUsage(usage, previous, turnId);
+  const next = turnCache ? { ...usage, turnCache } : usage;
+  const changed = JSON.stringify(previous) !== JSON.stringify(next);
+  runtime.latestTokenUsageByThreadId.set(threadId, next);
   return changed;
 }
 
@@ -322,6 +413,72 @@ function trackLatestToolUsage(runtime, message) {
   return false;
 }
 
+// Some app-server versions label a message only on item/completed. Preview
+// unclassified text separately: it must never become part of the saved answer
+// or trigger an attachment directive before we know the message phase.
+function handleCodexProcessItem(runtime, message) {
+  const { method, params = {} } = message;
+  const { threadId, turnId, item, delta } = params;
+  const agentDelta = method === "item/agentMessage/delta";
+  const agentItem = item?.type === "agentMessage";
+  const reasoning = item?.type === "reasoning" || method?.startsWith("item/reasoning/");
+  if (!reasoning && !agentDelta && !agentItem) return false;
+  const id = item?.id || params.itemId;
+  if (!threadId || !turnId || !id) return reasoning;
+  if (runtime.activeTurnIdByThreadId.get(threadId) !== turnId
+    || runtime.settlingTurnByThreadId?.has(threadId)) return true;
+
+  const key = codexMessageUtils.buildRunKey(threadId, turnId);
+  const entry = runtime.replyCardByRunKey.get(key);
+  const record = (itemId, summary, appendDelta = false) => recordReasoningTrace(runtime, {
+    threadId, turnId, itemId, summary, appendDelta, replaceSummary: !appendDelta,
+  });
+  let changed = false;
+  if (reasoning) {
+    // Only the public summary belongs on the card. Each part has its own index.
+    const partKey = (index) => id + ":summary:" + index;
+    if (method === "item/reasoning/summaryTextDelta" && typeof delta === "string") {
+      changed = record(partKey(params.summaryIndex ?? 0), delta, true);
+    } else if (Array.isArray(item?.summary)) {
+      item.summary.forEach((part, index) => {
+        if (typeof part === "string" && part.trim()) changed = record(partKey(index), part) || changed;
+      });
+    } else if (typeof item?.summary === "string") {
+      changed = record(partKey(0), item.summary);
+    }
+  } else {
+    const draft = entry?.codexDraft?.id === id ? entry.codexDraft : null;
+    const phase = item?.phase || params.phase || draft?.phase;
+    if (method === "item/started") {
+      if (entry) entry.codexDraft = { id, phase, text: "" };
+    } else if (agentDelta && typeof delta === "string") {
+      if (phase === "commentary") {
+        changed = record("comment:" + id, delta, true);
+      } else if (draft) {
+        draft.text += delta;
+        if (runtime.resolveChatType?.(entry.chatId) === "p2p") {
+          draft.preview = attachmentDirectives.stripSendDirectives(draft.text).replace(/\[\[(?:codex|yuan)-feishu-send:[^\]\n]*\]?$/, "");
+          changed = true;
+        }
+      } else {
+        return false;
+      }
+    } else if (method === "item/completed") {
+      if (draft) delete entry.codexDraft;
+      if (phase !== "commentary") {
+        if (!item.text && draft?.text) item.text = draft.text;
+        if (entry && phase === "final_answer") entry.hasFinalAnswer = true;
+        return false;
+      }
+      const text = attachmentDirectives.stripSendDirectives(item.text || draft?.text);
+      changed = record("comment:" + id, text) || Boolean(draft?.preview);
+    }
+  }
+  trackRunningTurnStartedAt(runtime, message);
+  if (changed && runtime.config.feishuStreamingOutput) refreshStreamingReplyCardForProgress(runtime, message);
+  return true;
+}
+
 function trackLatestReasoningSummary(runtime, message) {
   const method = String(message?.method || "");
   const params = message?.params || {};
@@ -349,7 +506,7 @@ function trackLatestReasoningSummary(runtime, message) {
   const itemId = String(item?.id || params?.itemId || "reasoning").trim();
   const summary = isReasoningTextDelta
     ? String(params?.delta || "")
-    : normalizeReasoningSummaryText(params?.delta || params?.summary || item?.summary || item?.text);
+    : params?.delta || params?.summary || item?.summary || item?.text;
   if (!threadId || !turnId || !itemId || !summary) {
     return false;
   }
@@ -360,6 +517,7 @@ function trackLatestReasoningSummary(runtime, message) {
     itemId: isRawTextDelta ? `${itemId}:text:${params?.contentIndex ?? 0}` : itemId,
     summary,
     appendDelta: isReasoningTextDelta,
+    replaceSummary: method === "item/reasoning/summaryPartAdded" && params.replaceSummary === true,
   });
 }
 
@@ -386,7 +544,7 @@ function recordToolTrace(runtime, { threadId, turnId, itemId, summary }) {
   return isNewTool || traceChanged;
 }
 
-function recordReasoningTrace(runtime, { threadId, turnId, itemId, summary, appendDelta = false }) {
+function recordReasoningTrace(runtime, { threadId, turnId, itemId, summary, appendDelta = false, replaceSummary = false }) {
   if (!(runtime.reasoningTraceByRunKey instanceof Map)) {
     runtime.reasoningTraceByRunKey = new Map();
   }
@@ -400,23 +558,25 @@ function recordReasoningTrace(runtime, { threadId, turnId, itemId, summary, appe
   const index = trace.findIndex((entry) => entry?.itemId === normalizedItemId);
   const previousEntry = trace[index];
   const previous = previousEntry?.summary || "";
-  const raw = appendDelta
-    ? `${reasoningDeltaTextByTraceEntry.get(previousEntry) ?? previous}${summary}`
-      .replace(/\u0000/g, "").trimStart().slice(0, MAX_REASONING_SUMMARY_LENGTH + 1)
-    : "";
-  const normalizedSummary = normalizeReasoningSummaryText(appendDelta ? raw : summary);
-  const merged = appendDelta ? normalizedSummary : mergeReasoningSummary(previous, normalizedSummary);
+  const paged = ["codex", "opencode", "chuang-os", "chuang"].includes(runtime.backend) && (appendDelta || replaceSummary);
+  const limit = paged ? MAX_PAGED_SUMMARY_LENGTH : MAX_REASONING_SUMMARY_LENGTH;
+  const prefix = appendDelta ? (reasoningDeltaTextByTraceEntry.get(previousEntry) ?? previous) : "";
+  const raw = (prefix + summary).replace(/\u0000/g, "").trimStart().slice(0, paged ? 102_400 : limit + 1);
+  const normalized = normalizeReasoningSummaryText(raw, limit);
+  const merged = appendDelta || replaceSummary ? normalized : mergeReasoningSummary(previous, normalized);
   if (merged === previous) {
-    if (appendDelta && previousEntry) reasoningDeltaTextByTraceEntry.set(previousEntry, raw);
+    if ((appendDelta || replaceSummary) && previousEntry) reasoningDeltaTextByTraceEntry.set(previousEntry, raw);
     return false;
   }
 
   const nextEntry = { itemId: normalizedItemId, summary: merged };
-  if (appendDelta) reasoningDeltaTextByTraceEntry.set(nextEntry, raw);
+  if (appendDelta || replaceSummary) reasoningDeltaTextByTraceEntry.set(nextEntry, raw);
   const next = index >= 0
     ? trace.map((entry, entryIndex) => (entryIndex === index ? nextEntry : entry))
     : [...trace, nextEntry];
-  runtime.reasoningTraceByRunKey.set(runKey, next.slice(-4));
+  const retained = next.slice(-64);
+  if (next.length > 64 || trace[0]?.omittedEarlier) retained[0].omittedEarlier = true;
+  runtime.reasoningTraceByRunKey.set(runKey, retained);
   return true;
 }
 
@@ -435,19 +595,24 @@ function mergeReasoningSummary(current, incoming) {
   return normalizeReasoningSummaryText(`${existing}\n${next}`);
 }
 
-function normalizeReasoningSummaryText(value) {
+function normalizeReasoningSummaryText(value, maxLength = MAX_REASONING_SUMMARY_LENGTH) {
   const clean = String(value || "")
     .replace(/\u0000/g, "")
     .replace(/\r\n/g, "\n")
+    .replace(/([^\s*])\*\*\*\*([^\s*])/g, "$1**\n\n**$2")
     .trim();
   if (!clean) {
     return "";
   }
-  const maxLength = MAX_REASONING_SUMMARY_LENGTH;
   if (clean.length <= maxLength) {
     return clean;
   }
-  return `${clean.slice(0, maxLength - 1).trimEnd()}…`;
+  if (maxLength === MAX_PAGED_SUMMARY_LENGTH) {
+    const head = clean.slice(0, maxLength / 2).replace(/[\uD800-\uDBFF]$/, "");
+    const tail = clean.slice(-maxLength / 2).replace(/^[\uDC00-\uDFFF]/, "");
+    return head + "\n\n_（单段过长，已省略中间部分）_\n\n" + tail;
+  }
+  return clean.slice(0, maxLength - 1).trimEnd().replace(/[\uD800-\uDBFF]$/, "") + "…";
 }
 
 function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
@@ -476,7 +641,15 @@ function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
   const runKey = codexMessageUtils.buildRunKey(threadId, turnId);
   const currentRunKey = runtime.currentRunKeyByThreadId.get(threadId) || "";
   if (!runtime.replyCardByRunKey.has(runKey) && !runtime.replyCardByRunKey.has(currentRunKey)) {
-    return;
+    // 公开摘要可能早于首段正文：沿用正常的合并刷新，不把摘要写入答案。
+    const firstPrivateSummary = ["codex", "chuang-os", "opencode"].includes(runtime.backend || process.env.AGENT_BRIDGE_BACKEND || "codex")
+      && runtime.activeTurnIdByThreadId.get(threadId) === turnId
+      && !runtime.settlingTurnByThreadId?.has(threadId)
+      && (runtime.interactions?.hasWaiting(threadId, turnId) || runtime.taskProgressByRunKey?.has(runKey) || runtime.reasoningTraceByRunKey?.get(runKey)?.length || runtime.toolTraceByRunKey?.get(runKey)?.length)
+      && runtime.config.feishuStreamingOutput
+      && (!currentRunKey || currentRunKey === runKey)
+      && runtime.resolveChatType?.(chatId) === "p2p";
+    if (!firstPrivateSummary) return;
   }
   runtime.upsertAssistantReplyCard({
     threadId,
@@ -535,6 +708,8 @@ function extractProgressStepText(message) {
       const title = String(event.title || "").trim();
       return title ? `正在${title}…` : "正在准备…";
     }
+    case "model_retry":
+      return String(event.title || "");
     case "model_started":
       return "思考中…";
     case "tool_started": {
@@ -712,15 +887,24 @@ function truncateInline(text, limit = 80) {
 
 async function deliverToFeishu(runtime, event) {
   if (event.type === "im.agent_reply") {
-    const attachmentResult = await attachmentDirectives.handleOutboundAttachmentDirectives(runtime, {
-      threadId: event.payload.threadId,
-      turnId: event.payload.turnId,
-      chatId: event.payload.chatId,
-      text: event.payload.text,
-    });
+    // Codex can send the final snapshot and turn/completed in one read.
+    // Commit ordinary text synchronously before the completion flush starts.
+    const privateOpenCode = runtime.backend === "opencode" && privateTasks(runtime, event.payload.chatId);
+    const plain = (runtime.backend === "codex" || privateOpenCode) && !attachmentDirectives.extractSendDirectives(event.payload.text).length;
+    const attachmentResult = plain ? { text: event.payload.text, sent: 0 }
+      : await attachmentDirectives.handleOutboundAttachmentDirectives(runtime, {
+        threadId: event.payload.threadId,
+        turnId: event.payload.turnId,
+        chatId: event.payload.chatId,
+        text: event.payload.text,
+      });
     if (!attachmentResult.text && attachmentResult.sent > 0) {
       return;
     }
+    // OpenCode 按增量切分正文。普通片段保留边界空白，附件指令仍只用过滤后的文字。
+    const openCodeDelta = runtime.backend === "opencode" && event.payload.mode === "delta";
+    const preserveDelta = openCodeDelta && typeof event.payload.text === "string"
+      && attachmentResult.text === event.payload.text.trim() && !attachmentResult.sent;
     const progressRunKey = runtime.progressRunKeyByThreadId.get(event.payload.threadId) || "";
     const replyRunKey = codexMessageUtils.buildRunKey(
       event.payload.threadId,
@@ -734,8 +918,9 @@ async function deliverToFeishu(runtime, event) {
       threadId: event.payload.threadId,
       turnId: event.payload.turnId,
       chatId: event.payload.chatId,
-      text: attachmentResult.text,
-      mode: event.payload.mode || "delta",
+      text: privateOpenCode && openCodeDelta ? attachmentDirectives.stripSendDirectives(event.payload.text, false)
+        : preserveDelta ? event.payload.text : attachmentResult.text,
+      mode: openCodeDelta ? "append_delta" : event.payload.mode || "delta",
       resetText: deltaStartsFreshReply,
       state: "streaming",
       deferFlush: !runtime.config.feishuStreamingOutput,
@@ -788,6 +973,7 @@ async function deliverToFeishu(runtime, event) {
         turnId: event.payload.turnId,
         chatId: event.payload.chatId,
         text: event.payload.text || "执行失败",
+        resetText: true,
         state: "failed",
       });
     } else if (event.payload.state === "cancelled") {

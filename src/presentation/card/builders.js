@@ -143,7 +143,7 @@ function buildApprovalCommandPreviewElements(commandPreview) {
   ];
 }
 
-function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "", model = "", effort = "", toolText = "", thinkingText = "", usageText = "", contextText = "", toolCountText = "", outputVisibleTailPercent = 10, backend = "" }) {
+function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "", model = "", effort = "", toolTitle = "🔧 工具执行", toolText = "", thinkingText = "", cacheText = "", usageText = "", contextText = "", toolCountText = "", outputVisibleTailPercent = 10, thinkingPanelExpanded = false, backend = "" }) {
   const normalizedState = state || "streaming";
   const content = typeof text === "string" && text.trim()
     ? text.trim()
@@ -181,6 +181,7 @@ function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "",
     elapsed,
     model,
     effort,
+    cacheText,
     usageText,
     contextText,
     toolCountText,
@@ -207,13 +208,13 @@ function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "",
           content: intro,
           text_size: "notation",
         },
-        {
+        ...(toolText === null ? [] : [{
           tag: "collapsible_panel",
           expanded: false,
           header: {
             title: {
               tag: "plain_text",
-              content: "🔧 工具执行",
+              content: toolTitle,
             },
             icon: {
               tag: "standard_icon",
@@ -232,14 +233,14 @@ function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "",
               text_size: "notation",
             },
           ],
-        },
-        {
+        }]),
+        ...(thinkingText === null ? [] : [{
           tag: "collapsible_panel",
-          expanded: false,
+          expanded: Boolean(thinkingPanelExpanded),
           header: {
             title: {
               tag: "plain_text",
-              content: normalizedState === "streaming" ? "💭 正在想" : "💭 思考完成",
+              content: normalizedState === "streaming" ? "💭 正在想" : normalizedState === "failed" ? "💭 思考中断" : "💭 思考完成",
             },
             icon: {
               tag: "standard_icon",
@@ -258,7 +259,7 @@ function buildAssistantReplyCard({ text, state, incomingText = "", elapsed = "",
               text_size: "notation",
             },
           ],
-        },
+        }]),
         ...outputElements,
         ...footerElements,
       ],
@@ -322,6 +323,7 @@ function buildAssistantReplyFooterElements({
   elapsed = "",
   model = "",
   effort = "",
+  cacheText = "",
   usageText = "",
   contextText = "",
   toolCountText = "",
@@ -331,12 +333,13 @@ function buildAssistantReplyFooterElements({
   if (model) {
     headline.push(escapeCardMarkdown(model));
   }
-  if (elapsed) {
-    headline.push(`耗时 ${escapeCardMarkdown(elapsed)}`);
-  }
   if (effort) {
     headline.push(`强度 ${escapeCardMarkdown(effort)}`);
   }
+  if (elapsed) {
+    headline.push(`耗时 ${escapeCardMarkdown(elapsed)}`);
+  }
+  if (cacheText) headline.push(escapeCardMarkdown(cacheText));
   elements.push({
     tag: "div",
     text: { tag: "lark_md", content: headline.join(" · ") },
@@ -1372,7 +1375,7 @@ function formatCodexParam(value) {
 function buildModelInfoText(workspaceRoot, current, availableModelsResult) {
   const model = current?.model || "默认";
   const effort = current?.effort || "默认";
-  const modelLines = buildAvailableModelLines(availableModelsResult, { limit: 10 });
+  const modelLines = buildAvailableModelLines(availableModelsResult, { limit: 60, moreHint: "/model update" });
   const canLoadModels = !availableModelsResult?.error;
   return [
     `当前项目：\`${workspaceRoot}\``,
@@ -1478,7 +1481,7 @@ function buildEffortValidationErrorText(workspaceRoot, modelEntry, rawEffort) {
   ].join("\n");
 }
 
-function buildAvailableModelLines(availableModelsResult, { limit = 10 } = {}) {
+function buildAvailableModelLines(availableModelsResult, { limit = 10, moreHint = "/model update" } = {}) {
   if (availableModelsResult?.error) {
     return [`获取可用模型失败：${availableModelsResult.error}`];
   }
@@ -1493,7 +1496,7 @@ function buildAvailableModelLines(availableModelsResult, { limit = 10 } = {}) {
     lines.push(`- \`${item.model}\``);
   }
   if (models.length > display.length) {
-    lines.push(`- ... 还有 ${models.length - display.length} 个，执行 \`/model\` 查看全部`);
+    lines.push(`- ... 还有 ${models.length - display.length} 个，执行 \`${moreHint}\` 查看全部`);
   }
   return lines;
 }

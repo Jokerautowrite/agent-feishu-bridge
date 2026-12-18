@@ -33,6 +33,9 @@ async function main() {
   const threadId = (await client.startThread({ cwd: fixture })).threadId;
   const first = await client.sendUserMessage({ threadId, text: "first prompt", workspaceRoot: fixture });
   await waitFor(events, (event) => event.method === "turn/completed" && event.params.turnId === first.turnId);
+  const usage = events.find((event) => event.method === "thread/tokenUsage/updated")?.params;
+  assert.equal(usage.turnId, first.turnId);
+  assert.deepStrictEqual(usage.tokenUsage.turnCache, { inputTokens: 100, cachedInputTokens: 80 });
 
   const persisted = store.getBackendSession(threadId);
   assert.equal(persisted.sessionId, "fake-session");
@@ -329,6 +332,7 @@ function runFakeClaude() {
       type: "result",
       is_error: false,
       session_id: "fake-session",
+      usage: { input_tokens: 15, cache_read_input_tokens: 80, cache_creation_input_tokens: 5 },
     })}\n`);
   }
 }

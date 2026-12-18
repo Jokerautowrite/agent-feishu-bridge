@@ -469,7 +469,11 @@ class ChuangOsRpcClient {
     const params = { input };
     const normalizedTid = nonEmptyString(threadId);
     if (normalizedTid) params.threadId = normalizedTid;
-    if (nonEmptyString(model)) params.model = nonEmptyString(model);
+    if (nonEmptyString(model)) {
+      const selected = nonEmptyString(model);
+      params.model = this.env.AGENT_BRIDGE_MODEL_GATEWAY_FILE
+        ? selected.slice(selected.indexOf("/") + 1) : selected;
+    }
     if (nonEmptyString(effort)) params.effort = nonEmptyString(effort);
     if (nonEmptyString(accessMode)) params.accessMode = nonEmptyString(accessMode);
     if (nonEmptyString(workspaceRoot)) params.workspaceRoot = nonEmptyString(workspaceRoot);

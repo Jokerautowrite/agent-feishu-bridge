@@ -1,3 +1,4 @@
+const { withDeliveryHint } = require("../attachments/delivery-hint");
 const { filterThreadsByWorkspaceRoot, isWorkspaceAllowed } = require("../../shared/workspace-paths");
 const { extractSwitchThreadId } = require("../../shared/command-parsing");
 const codexMessageUtils = require("../../infra/codex/message-utils");
@@ -70,7 +71,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
     console.log(`[codex-im] turn/start first message thread=${createdThreadId}`);
     await runtime.codex.sendUserMessage({
       threadId: createdThreadId,
-      text: buildMessageWithBridgeCapabilities(normalized),
+      text: withDeliveryHint(runtime, normalized, buildMessageWithBridgeCapabilities(normalized)),
       attachments: normalized.attachments || [],
       model: normalized.visionModelOverride || codexParams.model || null,
       effort: codexParams.effort || null,
@@ -87,7 +88,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
     await ensureThreadResumed(runtime, threadId, codexParams.model);
     await runtime.codex.sendUserMessage({
       threadId,
-      text: buildMessageWithBridgeCapabilities(normalized),
+      text: withDeliveryHint(runtime, normalized, buildMessageWithBridgeCapabilities(normalized)),
       attachments: normalized.attachments || [],
       model: normalized.visionModelOverride || codexParams.model || null,
       effort: codexParams.effort || null,
@@ -115,7 +116,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
     console.log(`[codex-im] turn/start retry thread=${recreatedThreadId}`);
     await runtime.codex.sendUserMessage({
       threadId: recreatedThreadId,
-      text: buildMessageWithBridgeCapabilities(normalized),
+      text: withDeliveryHint(runtime, normalized, buildMessageWithBridgeCapabilities(normalized)),
       attachments: normalized.attachments || [],
       model: normalized.visionModelOverride || codexParams.model || null,
       effort: codexParams.effort || null,
@@ -153,8 +154,8 @@ async function getOrCreateWorkspaceThread(runtime, { bindingKey, workspaceRoot, 
   return createPromise;
 }
 
-async function createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized }) {
-  const codexParams = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+async function createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized, params }) {
+  const codexParams = params || runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
   const startArgs = { cwd: workspaceRoot };
   if (codexParams.model) {
     startArgs.model = codexParams.model;
@@ -173,6 +174,7 @@ async function createWorkspaceThread(runtime, { bindingKey, workspaceRoot, norma
     resolvedThreadId,
     codexMessageUtils.buildBindingMetadata(normalized)
   );
+  if (params) runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, workspaceRoot, params);
   runtime.resumedThreadIds.add(resolvedThreadId);
   runtime.setPendingThreadContext(resolvedThreadId, normalized);
   runtime.setThreadBindingKey(resolvedThreadId, bindingKey);
@@ -233,7 +235,12 @@ async function handleNewCommand(runtime, normalized) {
       } catch (error) {
         console.warn(`[codex-im] new command model catalog refresh failed: ${error.message}`);
       }
-      return createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized });
+      // 网关模式下 /new 只开新线程，沿用用户当前选的模型/强度，不重置成 env 默认。
+      const kept = runtime.config?.modelGateway
+        ? runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot)
+        : null;
+      const params = kept && (kept.model || kept.effort) ? kept : undefined;
+      return createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized, params });
     });
     console.log(
       `[codex-im] new command created thread=${createdThreadId} `
@@ -377,7 +384,8 @@ async function switchThreadById(runtime, normalized, threadId, { replyToMessageI
     }
 
     const resolvedWorkspaceRoot = selectedThread.cwd || workspaceRoot;
-    const switchParams = runtime.getCodexParamsForWorkspace(bindingKey, resolvedWorkspaceRoot);
+    const saved = runtime.config?.modelGateway && runtime.sessionStore.getBinding(bindingKey)?.paramsByThread?.[threadId];
+    const switchParams = saved || runtime.getCodexParamsForWorkspace(bindingKey, resolvedWorkspaceRoot);
     await ensureThreadResumed(runtime, threadId, switchParams.model);
     runtime.sessionStore.setThreadIdForWorkspace(
       bindingKey,
@@ -385,6 +393,7 @@ async function switchThreadById(runtime, normalized, threadId, { replyToMessageI
       threadId,
       codexMessageUtils.buildBindingMetadata(normalized)
     );
+    if (saved) runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, resolvedWorkspaceRoot, saved);
     runtime.setThreadBindingKey(threadId, bindingKey);
     runtime.setThreadWorkspaceRoot(threadId, resolvedWorkspaceRoot);
     if (!runtime.activeTurnIdByThreadId.has(threadId)) {

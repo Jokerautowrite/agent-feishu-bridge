@@ -19,6 +19,7 @@ const { randomUUID } = require("crypto");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
+const { splitCacheUsage } = require("../../shared/cache-usage");
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const DEFAULT_CWD = process.env.CLAUDE_BRIDGE_CWD || os.homedir();
@@ -240,6 +241,53 @@ function cliModelId(m) {
   if (!raw) return "";
   if (/^ccs-/i.test(raw)) return raw;
   return normalizeModel(raw);
+}
+
+/**
+ * 解析可选的按 provider 路由配置。未设置 AGENT_BRIDGE_CLAUDE_ROUTES 时返回 null；
+ * 一旦设置，任何缺失或未知 provider 都直接失败（fail closed）。
+ */
+function resolveClaudeProviderRoute(env, modelId) {
+  const routesFile = String(env?.AGENT_BRIDGE_CLAUDE_ROUTES || "").trim();
+  if (!routesFile) return null;
+  const fail = (msg) => { throw new Error(`Claude provider route error: ${msg}`); };
+  const raw = String(modelId || "").trim();
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash === raw.length - 1) {
+    fail(`model "${raw}" must be "<provider>/<model>"`);
+  }
+  const provider = raw.slice(0, slash);
+  const bare = raw.slice(slash + 1).trim();
+  if (!bare) fail(`model "${raw}" is missing the model name after provider "${provider}"`);
+  let routes;
+  try {
+    routes = JSON.parse(fs.readFileSync(routesFile, "utf8"));
+  } catch (error) {
+    fail("cannot read routes file");
+  }
+  if (!routes || typeof routes !== "object" || Array.isArray(routes)) {
+    fail("routes file must be a JSON object");
+  }
+  if (!Object.prototype.hasOwnProperty.call(routes, provider)) {
+    fail(`unknown provider "${provider}"`);
+  }
+  const entry = routes[provider];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    fail(`invalid config for provider "${provider}"`);
+  }
+  const baseURL = String(entry.baseURL || "").trim();
+  const apiKeyFile = String(entry.apiKeyFile || "").trim();
+  if (!baseURL || !apiKeyFile) {
+    fail(`provider "${provider}" requires baseURL and apiKeyFile`);
+  }
+  let apiKey = "";
+  try {
+    apiKey = fs.readFileSync(apiKeyFile, "utf8").trim();
+  } catch (error) {
+    fail(`cannot read apiKeyFile for provider "${provider}"`);
+  }
+  if (!apiKey) fail(`apiKeyFile for provider "${provider}" is empty`);
+  return { provider, bare, baseURL, apiKey };
 }
 
 /**
@@ -614,15 +662,17 @@ class ClaudeRpcClient {
       ...(this.sessionStore?.getBackendSession(tid) || {}),
       cwd: workspaceRoot || this.cwd,
     };
-    // Magpie 是唯一模型网关。飞书/会话中的模型 id 原样交给 Claude CLI；
-    // 不再经过 CC Switch 目录校验，也不把 group/claude 重写成 ccs-claude-*。
+    // 保留会话中的完整模型 ID，仅在启动 CLI 时拆分供应商。
     const claudeModelId = cliModelId(rawModel);
+    const providerRoute = resolveClaudeProviderRoute(this.env, claudeModelId);
     st.modelId = claudeModelId;
     delete st.modelProvider;
-    // 先把窗口按 Magpie 目录定下来（异步拉一次目录，有 5 分钟缓存）
-    try {
-      st.contextWindow = await this.contextWindowForModel(claudeModelId);
-    } catch {}
+    // 显式路由避免再次请求网关（独立救援也适用）。
+    if (!providerRoute) {
+      try {
+        st.contextWindow = await this.contextWindowForModel(claudeModelId);
+      } catch {}
+    }
     this.threads.set(tid, st);
     const turnId = randomUUID();
 
@@ -654,9 +704,12 @@ class ClaudeRpcClient {
 
     const args = [...this.commandArgs, "-p", prompt,
       "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
-    // 原样传给 CLI。`group/claude` 等 Magpie 路由 id 由 Magpie 解析。
-    const m = claudeModelId;
+    // 未配置路由时原样传给 CLI；配置路由后只传首个斜杠后的裸模型名。
+    const m = providerRoute ? providerRoute.bare : claudeModelId;
     if (m) args.push("--model", m);
+    if (providerRoute) {
+      args.push("--settings", JSON.stringify({ availableModels: [m], model: m }));
+    }
     if (m !== String(rawModel || "").trim() && rawModel) {
       this.log(`model "${rawModel}" → "${m}"（归一化后传给 Claude CLI）`);
     }
@@ -667,9 +720,24 @@ class ClaudeRpcClient {
 
     this.emit("turn/started", { threadId: tid, turnId });
 
+    const childEnv = { ...this.env };
+    if (providerRoute) {
+      delete childEnv.ANTHROPIC_API_KEY;
+      delete childEnv.ANTHROPIC_CUSTOM_HEADERS;
+      delete childEnv.CLAUDE_CODE_OAUTH_TOKEN;
+      childEnv.ANTHROPIC_BASE_URL = providerRoute.baseURL;
+      childEnv.ANTHROPIC_AUTH_TOKEN = providerRoute.apiKey;
+      childEnv.ANTHROPIC_DEFAULT_OPUS_MODEL = providerRoute.bare;
+      childEnv.ANTHROPIC_DEFAULT_SONNET_MODEL = providerRoute.bare;
+      childEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = providerRoute.bare;
+      childEnv.ANTHROPIC_SMALL_FAST_MODEL = providerRoute.bare;
+      childEnv.ANTHROPIC_MODEL = providerRoute.bare;
+      childEnv.CLAUDE_CODE_SUBAGENT_MODEL = providerRoute.bare;
+      childEnv.ANTHROPIC_DEFAULT_FABLE_MODEL = providerRoute.bare;
+    }
     const child = spawn(this.command, args, {
-      // 环境原样继承：ANTHROPIC_BASE_URL 指向 cc-switch 本地代理，凭据由 cc-switch 管理。
-      cwd: st.cwd, env: { ...this.env }, stdio: ["ignore", "pipe", "pipe"],
+      // 未配置路由时环境原样继承；配置路由时只在子进程注入所选 provider 的地址与密钥。
+      cwd: st.cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"],
     });
 
     let buf = "";
@@ -831,7 +899,7 @@ class ClaudeRpcClient {
       const u = ev.message?.usage;
       if (u) {
         this.emit("thread/tokenUsage/updated", {
-          threadId,
+          threadId, turnId,
           tokenUsage: buildCardUsage(
             { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0 },
             st.contextWindow || 0
@@ -882,6 +950,9 @@ class ClaudeRpcClient {
       const ru = ev.usage || {};
       const inputTokens = Number(mu?.inputTokens ?? ru.input_tokens ?? 0);
       const outputTokens = Number(mu?.outputTokens ?? ru.output_tokens ?? 0);
+      // Use the result's whole-turn counts, not individual streamed content blocks.
+      const turnCache = splitCacheUsage(ru.input_tokens, ru.cache_read_input_tokens, ru.cache_creation_input_tokens)
+        || splitCacheUsage(mu?.inputTokens, mu?.cacheReadInputTokens, mu?.cacheCreationInputTokens);
       // 分子 totalTokens：必须用 transcript 里的单次真实用量，不能用上面的累计值，
       // 否则一轮里每多一次工具调用就多算一份上下文（见 readLiveContextTokens）。
       const liveContext = readLiveContextTokens(st.sessionId, st.cwd || this.cwd);
@@ -889,14 +960,10 @@ class ClaudeRpcClient {
       // 绝不能退回 inputTokens+outputTokens——那是整轮累计，会虚高十倍，就是 10-09 那个 bug。
       if (liveContext > 0) st.lastLiveContext = liveContext;
       const totalTokens = st.lastLiveContext || (inputTokens + outputTokens);
-      if (inputTokens || outputTokens || ctxWindow || totalTokens) {
-        this.emit("thread/tokenUsage/updated", {
-          threadId,
-          tokenUsage: buildCardUsage(
-            { inputTokens, outputTokens, totalTokens },
-            st.contextWindow || 0
-          ),
-        });
+      if (inputTokens || outputTokens || ctxWindow || totalTokens || turnCache?.inputTokens) {
+        const tokenUsage = buildCardUsage({ inputTokens, outputTokens, totalTokens }, st.contextWindow || 0);
+        if (turnCache) tokenUsage.turnCache = turnCache;
+        this.emit("thread/tokenUsage/updated", { threadId, turnId, tokenUsage });
       }
       if (ev.is_error) {
         const msg = String(

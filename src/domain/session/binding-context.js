@@ -1,3 +1,4 @@
+const { closeInteractions } = require("../interaction/card-flow");
 const MAX_PENDING_BINDING_CONTEXT_ENTRIES = 300;
 const MAX_PENDING_THREAD_CONTEXT_ENTRIES = 500;
 const MAX_REPLY_CARD_ENTRIES = 500;
@@ -149,6 +150,12 @@ function cleanupThreadRuntimeState(runtime, threadId) {
     return;
   }
 
+  if (runtime.interactions) closeInteractions(runtime, threadId);
+  for (const runs of [runtime.taskProgressByRunKey, runtime.directiveTails]) {
+    for (const key of runs?.keys() || []) {
+      if (key.startsWith(threadId + ":")) runs.delete(key);
+    }
+  }
   runtime.pendingApprovalByThreadId.delete(threadId);
   runtime.activeTurnIdByThreadId.delete(threadId);
   runtime.activeTurnStartedAtByThreadId.delete(threadId);

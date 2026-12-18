@@ -200,6 +200,7 @@ class FeishuClientAdapter {
     fileBuffer,
     fileType = "stream",
     msgType = "file",
+    imageKey,
     duration = null,
     replyToMessageId = "",
     replyInThread = false,
@@ -223,7 +224,7 @@ class FeishuClientAdapter {
               ? { duration: normalizedDuration }
               : {}),
           })
-        : JSON.stringify({ file_key: fileKey });
+        : JSON.stringify({ file_key: fileKey, ...(msgType === "media" && imageKey ? { image_key: imageKey } : {}) });
     return this.sendResourceMessage({
       chatId,
       replyToMessageId,

@@ -79,11 +79,23 @@ function extractSendDirectivesWithRegex(text, regex) {
   return result;
 }
 
-function stripSendDirectives(text) {
-  return String(text || "")
-    .replace(SEND_DIRECTIVE_RE, "")
-    .replace(LEGACY_SEND_DIRECTIVE_RE, "")
-    .trim();
+function stripSendDirectives(text, trim = true) {
+  const clean = String(text || "").replace(SEND_DIRECTIVE_RE, "").replace(LEGACY_SEND_DIRECTIVE_RE, "");
+  return trim ? clean.trim() : clean;
+}
+
+// Keep only a possible unfinished directive. Normal text and complete markers can flow immediately.
+function splitDirectiveDelta(text) {
+  const start = text.lastIndexOf("[[");
+  if (start >= 0) {
+    const tail = text.slice(start);
+    const markers = ["[[codex-feishu-send:", "[[yuan-feishu-send:"];
+    if (tail.length <= 4096 && markers.some(m => m.startsWith(tail)
+      || (tail.startsWith(m) && /^[^\]\n]*\]?$/.test(tail.slice(m.length))))) {
+      return [text.slice(0, start), tail];
+    }
+  }
+  return text.endsWith("[") ? [text.slice(0, -1), "["] : [text, ""];
 }
 
 async function sendWorkspaceAttachment(runtime, { chatId, workspaceRoot, requestedPath }) {
@@ -210,4 +222,5 @@ module.exports = {
   extractSendDirectives,
   handleOutboundAttachmentDirectives,
   stripSendDirectives,
+  splitDirectiveDelta,
 };

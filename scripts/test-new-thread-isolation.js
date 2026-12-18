@@ -142,9 +142,56 @@ function testDuplicateKeyDoesNotSwallowDifferentCards() {
   void third;
 }
 
+async function testNewKeepsGatewayModelChoice() {
+  // 网关模式下 /new 只能开新线程，不能把用户选的模型（opencode 免费 deepseek）
+  // 悄悄改回 env 默认模型。
+  const runtime = createRuntime();
+  runtime.config.modelGateway = {
+    url: "http://127.0.0.1:9/v1/models",
+    prefix: "magpie",
+    manual: ["opencode/deepseek-v4.1-flash-free"],
+    exclude: [],
+  };
+  runtime.config.defaultCodexModel = "magpie/5yuan/deepseek-flash";
+  runtime.config.defaultCodexEffort = "medium";
+  runtime.config.modelCatalogTtlMs = 5 * 60 * 1000;
+  runtime.config.modelCatalogTimeoutMs = 200;
+  runtime.codex.listModels = async () => ({
+    data: [
+      { id: "magpie/5yuan/deepseek-flash", model: "magpie/5yuan/deepseek-flash", supportedReasoningEfforts: [] },
+      {
+        id: "opencode/deepseek-v4.1-flash-free",
+        model: "opencode/deepseek-v4.1-flash-free",
+        supportedReasoningEfforts: ["low", "high", "max"],
+      },
+    ],
+  });
+  runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, workspaceRoot, {
+    model: "opencode/deepseek-v4.1-flash-free",
+    effort: "high",
+  });
+
+  await runtime.handleNewCommand({
+    workspaceId: "fixture",
+    chatId: "oc_group",
+    chatType: "group",
+    messageId: "m10",
+    threadKey: "",
+  });
+
+  const saved = runtime.sessionStore.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+  assert.deepEqual(
+    saved,
+    { model: "opencode/deepseek-v4.1-flash-free", effort: "high" },
+    "/new must keep the selected model instead of resetting to the gateway default",
+  );
+  assert.equal(runtime.starts.at(-1).model, "opencode/deepseek-v4.1-flash-free");
+}
+
 async function main() {
   await testPanelNewIsolatesFollowingMessage();
   testDuplicateKeyDoesNotSwallowDifferentCards();
+  await testNewKeepsGatewayModelChoice();
   console.log("new-thread isolation fixtures ok");
 }
 

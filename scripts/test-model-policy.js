@@ -99,5 +99,62 @@ const { loadAvailableModels } = require("../src/domain/workspace/workspace-servi
     assert.deepEqual(ensureCalls, ["gateway", "legacy", "legacy", "gateway"]);
   }
 
+  // gateway 策略：TTL 命中缓存时也要保留后端声明的推理强度（面板 /effort 靠它）
+  {
+    const { policyCatalog } = require("../src/shared/model-policy");
+    const gatewayConfig = {
+      modelGateway: {
+        url: "http://127.0.0.1:9/v1/models",
+        prefix: "magpie",
+        manual: ["opencode/deepseek-v4.1-flash-free"],
+        exclude: [],
+      },
+      defaultCodexModel: "magpie/5yuan/deepseek-flash",
+    };
+    const catalog = policyCatalog(
+      {
+        getAvailableModelCatalog: () => ({
+          updatedAt: new Date().toISOString(),
+          models: [
+            { id: "magpie/5yuan/deepseek-flash", model: "magpie/5yuan/deepseek-flash", supportedReasoningEfforts: [] },
+            {
+              id: "opencode/deepseek-v4.1-flash-free",
+              model: "opencode/deepseek-v4.1-flash-free",
+              supportedReasoningEfforts: ["low", "high", "max"],
+            },
+          ],
+        }),
+      },
+      gatewayConfig,
+    );
+    assert.deepEqual(catalog.models.map((m) => m.model), [
+      "magpie/5yuan/deepseek-flash",
+      "opencode/deepseek-v4.1-flash-free",
+    ]);
+    assert.equal(catalog.models[0].isDefault, true);
+    assert.deepEqual(catalog.models[1].supportedReasoningEfforts, ["low", "high", "max"]);
+
+    const runtime = {
+      config: { ...gatewayConfig, modelCatalogTtlMs: 5 * 60 * 1000, modelCatalogTimeoutMs: 5 },
+      codex: { listModels: () => new Promise(() => {}) },
+      sessionStore: {
+        getAvailableModelCatalog: () => ({
+          updatedAt: new Date().toISOString(),
+          models: [
+            { id: "magpie/5yuan/deepseek-flash", model: "magpie/5yuan/deepseek-flash", supportedReasoningEfforts: [] },
+            {
+              id: "opencode/deepseek-v4.1-flash-free",
+              model: "opencode/deepseek-v4.1-flash-free",
+              supportedReasoningEfforts: ["low", "high", "max"],
+            },
+          ],
+        }),
+      },
+    };
+    const ttl = await loadAvailableModels(runtime, { forceRefresh: false });
+    assert.equal(ttl.source, "cache");
+    assert.deepEqual(ttl.models[1].supportedReasoningEfforts, ["low", "high", "max"]);
+  }
+
   console.log("model policy: PASS");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

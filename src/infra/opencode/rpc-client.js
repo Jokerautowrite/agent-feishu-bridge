@@ -18,16 +18,18 @@
  *   GET  /event                      → SSE 全局事件流
  *
  * SSE 事件 → 契约映射：
- *   message.part.delta (field=text)         → item/agentMessage/delta
+ *   message.part.delta (field=text)         → 按片段类型分发正文或公开摘要增量
  *   message.part.updated (type=text, delta) → item/agentMessage/delta
  *   message.part.updated (type=reasoning)   → 推理摘要（reasoningTrace）
  *   message.part.updated (type=tool)        → item/started / item/completed
+ *   message.part.updated (type=step-finish) → thread/tokenUsage/updated
  *   session.status (type=busy)              → turn/started
  *   session.status (type=idle)              → turn/completed
  *   POST 响应 info.tokens                    → thread/tokenUsage/updated
  */
 const { randomUUID } = require("crypto");
 const os = require("os");
+const { splitCacheUsage } = require("../../shared/cache-usage");
 
 const DEFAULT_SERVER_URL = process.env.OPENCODE_SERVER_URL || "http://127.0.0.1:4096";
 const DEFAULT_AGENT = process.env.OPENCODE_AGENT || "build";
@@ -84,7 +86,7 @@ async function postWithRetry(url, body, opts = {}) {
 // 把平铺 usage 包装成卡片端期望的 { last: {...}, modelContextWindow } 结构。
 // 卡片 formatContextText 只认 tokenUsage.last.totalTokens + modelContextWindow，
 // 平铺结构会让"📝 上下文 xx/xx (x%)"进度条行缺失。
-function wrapUsageForCard(usage, modelContextWindow) {
+function wrapUsageForCard(usage, modelContextWindow, turnCache) {
   const last = {
     inputTokens: Number(usage?.inputTokens || 0),
     outputTokens: Number(usage?.outputTokens || 0),
@@ -93,6 +95,7 @@ function wrapUsageForCard(usage, modelContextWindow) {
     reasoningOutputTokens: Number(usage?.reasoningOutputTokens || 0),
   };
   const out = { last };
+  if (turnCache) out.turnCache = { ...turnCache };
   if (modelContextWindow > 0) out.modelContextWindow = modelContextWindow;
   return out;
 }
@@ -151,6 +154,18 @@ async function fetchProviderModelCatalog(baseURL, apiKey, timeoutMs = 6000) {
   }
 }
 
+// 网关错误可能包含请求和地址。只把允许展示的状态码或类别送到卡片。
+function describeProviderFailure(error) {
+  const message = String(error?.data?.message || error?.message || "");
+  const code = String(error?.data?.statusCode || error?.status || "").match(/^[45]\d\d$/)?.[0]
+    || message.match(/\bHTTP\s*([45]\d\d)\b/i)?.[1];
+  if (code) return "HTTP " + code;
+  if (error?.name === "ProviderAuthError") return "认证失败";
+  if (/timed? ?out/i.test(message)) return "连接超时";
+  if (error?.name === "MessageAbortedError") return "请求已中止";
+  return "未收到有效响应";
+}
+
 function extractTextFromParts(parts) {
   if (!Array.isArray(parts)) return "";
   return parts
@@ -196,10 +211,9 @@ class OpencodeRpcClient {
     this.logLevel = opts.logLevel || "normal";
     this.listeners = [];
     this.threads = new Map();        // threadId -> opencode sessionId + cwd
-    this.running = new Map();        // sessionId -> { turnId, timers, buffer, toolItems, reasoning, tokenUsage }
+    this.running = new Map();        // sessionId -> active turn
     this.sessionDirs = new Map();    // sessionId -> directory（事件路由用）
     this.sseSubs = new Map();        // directory(""=serve根) -> { controller, stop, ready }
-    this.reasoningPartIds = new Set(); // 已确认是 reasoning 的 part id（delta 过滤用）
     this.sseStopped = false;
     this.connected = false;
     this.sseLoopStarted = false;
@@ -513,6 +527,24 @@ class OpencodeRpcClient {
     // 缓存动态目录，供 resolveModelSelection / 上下文窗口查询复用
     this.providerCatalogCache = dynamicById;
 
+    // provider 模型声明的 reasoning variants（如 opencode 免费 deepseek 只有 low/high/max）。
+    // 用于精确暴露 /effort 选项，并在发消息时传 variant（缺省空数组=该模型不支持 variant）。
+    const variantById = new Map();
+    for (const p of resolvedProviders) {
+      const pid = String(p?.id || "").trim();
+      if (!pid) continue;
+      const vm = new Map();
+      for (const [mid, m] of Object.entries(p?.models || {})) {
+        const vs = m?.variants;
+        const keys = Array.isArray(vs)
+          ? vs.map((x) => (typeof x === "string" ? x : String(x?.value || ""))).filter(Boolean)
+          : (vs && typeof vs === "object" ? Object.keys(vs) : []);
+        vm.set(mid, keys);
+      }
+      variantById.set(pid, vm);
+    }
+    this.modelVariants = variantById;
+
     const models = [];
     const seen = new Set();
     let configured = normalizeModelId(config?.model || "");
@@ -530,12 +562,14 @@ class OpencodeRpcClient {
       const n = normalizeModelId(id);
       if (n && !seen.has(n)) {
         seen.add(n);
+        const q = splitQualifiedModelId(n);
+        const declared = q ? variantById.get(q.providerID)?.get(q.modelID) : null;
         models.push({
           id: n,
           model: n,
           displayName: displayName || n,
           isDefault: n === configured,
-          supportedReasoningEfforts: [...SUPPORTED_EFFORTS],
+          supportedReasoningEfforts: declared ? [...declared] : [],
         });
       }
     };
@@ -714,10 +748,14 @@ class OpencodeRpcClient {
       turnId,
       buffer: "",
       toolItems: new Map(),   // callID -> { id, type, name, command }
-      reasoningText: "",
-      tokenUsage: null,
+      streamParts: new Map(), // 当前轮内按 part id 区分摘要、正文和未分类增量
+      cacheStepIds: new Set(),
+      turnCache: { inputTokens: 0, cachedInputTokens: 0 },
+      modelWindow: findModelContextWindow(this.configCache, modelSelection?.providerID, modelSelection?.modelID)
+        || this.providerCatalogCache.get(modelSelection?.providerID)?.get(modelSelection?.modelID)?.contextWindow,
       settled: false,
       sawText: false,
+      postPending: true,
     };
     this.running.set(key, run);
 
@@ -740,13 +778,15 @@ class OpencodeRpcClient {
 
     // 首事件超时：后端没动静就主动失败，不让人干等
     const fail = (reason) => {
-      if (run.settled) return;
+      if (run.settled || run.cancelling) return;
       run.settled = true;
       if (run.firstTimer) clearTimeout(run.firstTimer);
       if (run.turnTimer) clearTimeout(run.turnTimer);
+      clearTimeout(run.idleTimer);
       this.running.delete(key);
       this.emit("turn/failed", { threadId: tid, turnId, error: { message: reason } });
     };
+    run.fail = fail;
     run.firstTimer = setTimeout(
       () => fail(`后端 ${Math.round(FIRST_EVENT_TIMEOUT_MS / 1000)} 秒内没有任何响应，已中止。常见原因：opencode serve 未运行、模型不可用、认证过期。`),
       FIRST_EVENT_TIMEOUT_MS
@@ -763,6 +803,17 @@ class OpencodeRpcClient {
     // 重试仍失败且 SSE 已开始流 → 消息其实已送达，不致命；否则 fail。
     const body = { parts };
     if (modelSelection) body.model = modelSelection;
+    const requestedEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+    if (requestedEffort && SUPPORTED_EFFORTS.has(requestedEffort) && modelSelection) {
+      const declared = this.modelVariants?.get(modelSelection.providerID)?.get(modelSelection.modelID);
+      if (!Array.isArray(declared) || declared.length === 0) {
+        // 未声明 variants 的模型（如 magpie 网关）不传 variant，保持兼容
+      } else if (declared.includes(requestedEffort)) {
+        body.variant = requestedEffort;
+      } else {
+        this.log(`effort=${requestedEffort} 不在 ${modelSelection.providerID}/${modelSelection.modelID} 可选 variants [${declared.join(",")}] 内，忽略`);
+      }
+    }
     const respPromise = postWithRetry(`${this.serverUrl}/session/${sessionId}/message`, body)
       .catch((err) => {
         if (!run.settled && run.sawText) {
@@ -774,26 +825,29 @@ class OpencodeRpcClient {
       });
 
     respPromise.then(async (resp) => {
-      if (!resp || run.settled) return;
+      if (!resp || run.settled || run.cancelling) return;
       try {
+        if (resp.ok === false) return fail("OpenCode 请求失败（HTTP " + resp.status + "），请稍后重试。");
         const data = await resp.json();
+        if (run.settled) return;
+        if (data?.info?.error || data?.error) {
+          return fail(this.providerFailureText(data.info?.error || data.error));
+        }
         const usage = extractUsageTokenCounts(data?.info);
         if (usage) {
-          run.tokenUsage = usage;
-          // 补上模型上下文窗口：codex 桥的 usage 自带 modelContextWindow，
-          // opencode 的 info.tokens 没有，需从 /config 的 limit.context 解析。
-          // 否则卡片底部"📝 上下文 xx/xx (x%)"进度条行缺失。
-          let emitUsage = usage;
-          let modelWindow = 0;
+          // POST may repeat the final SSE step. Never add it to the step totals.
           try {
-            modelWindow = await this.resolveSessionContextWindow(sessionId);
-            if (modelWindow > 0) {
-              emitUsage = { ...usage, modelContextWindow: modelWindow };
-            }
+            run.modelWindow ||= await this.resolveSessionContextWindow(sessionId);
           } catch (e) {
             this.log(`resolve context window failed: ${e.message}`);
           }
-          this.emit("thread/tokenUsage/updated", { threadId: tid, tokenUsage: wrapUsageForCard(emitUsage, modelWindow) });
+          if (run.settled) return;
+          const tokens = data.info.tokens;
+          const cache = run.cacheStepIds.size ? run.turnCache
+            : splitCacheUsage(tokens.input, tokens.cache?.read, tokens.cache?.write);
+          this.emit("thread/tokenUsage/updated", {
+            threadId: tid, turnId, tokenUsage: wrapUsageForCard(usage, run.modelWindow, cache),
+          });
         }
         // 同步响应里若已有最终文本且 SSE 没给过正文，补一次
         if (!run.sawText) {
@@ -807,12 +861,36 @@ class OpencodeRpcClient {
             });
           }
         }
+        if (data?.info?.time?.completed && data.info.finish !== "tool-calls") {
+          run.postPending = false;
+          this.completeTurn(sessionId, run, tid, turnId);
+        }
       } catch (e) {
-        this.log(`failed to parse POST response: ${e.message}`);
+        if (!run.sawText) fail("无法读取 OpenCode 响应，请稍后重试。");
+      } finally {
+        run.postPending = false;
+        if (run.idleTimer) this.completeTurn(sessionId, run, tid, turnId);
       }
     });
 
     return { threadId: tid, turnId };
+  }
+
+  async replyToInteraction({ threadId, turnId, kind, requestId, action, body }) {
+    const run = this.running.get(threadId);
+    const expired = () => Object.assign(Error("OpenCode request expired"), { code: "INTERACTION_EXPIRED" });
+    if (!run || run.turnId !== turnId || run.settled || run.cancelling) throw expired();
+    const url = new URL(this.serverUrl + "/" + kind + "/" + encodeURIComponent(requestId) + "/" + action);
+    const dir = this.sessionDirs.get(threadId);
+    if (dir) url.searchParams.set("directory", dir);
+    // A timed-out authorization must never be retried automatically.
+    const response = await fetch(url, {
+      method: "POST", headers: buildAuthHeaders(body ? { "Content-Type": "application/json" } : {}),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(1800), redirect: "error",
+    });
+    if (response.status === 404) throw expired();
+    if (!response.ok || await response.json() !== true) throw Error("OpenCode acknowledgement missing");
+    return { status: action === "reject" || body?.reply === "reject" ? "rejected" : "resolved" };
   }
 
   // ── SSE 事件翻译 ────────────────────────────────────
@@ -820,10 +898,10 @@ class OpencodeRpcClient {
     if (!raw || typeof raw !== "object") return;
     const props = raw.properties || {};
     const sessionId = props.sessionID
-      || (props.part && typeof props.part === "object" ? props.part.sessionID : null);
+      || props.part?.sessionID || props.info?.sessionID;
     if (!sessionId || typeof sessionId !== "string") return;
     const run = this.running.get(sessionId);
-    if (!run) return;
+    if (!run || run.cancelling) return;
     const tid = sessionId;
     const turnId = run.turnId;
 
@@ -836,60 +914,99 @@ class OpencodeRpcClient {
 
     const type = raw.type;
     switch (type) {
-      case "message.part.delta": {
-        if (props.field !== "text") return;
-        // 该 delta 若属于 reasoning part，跳过（只做推理摘要，不当正文）
-        const partID = typeof props.partID === "string" ? props.partID : "";
-        if (partID && this.reasoningPartIds.has(partID)) return;
-        const delta = typeof props.delta === "string" ? props.delta : "";
-        if (!delta) return;
-        run.sawText = true;
-        run.buffer += delta;
-        if (run.buffer.length > MAX_TEXT_BUFFER) {
-          run.buffer = run.buffer.slice(0, MAX_TEXT_BUFFER) + "\n\n…(内容过长，已截断)";
-        }
-        this.emit("item/agentMessage/delta", {
-          threadId: tid,
-          turnId,
-          delta,
+      case "todo.updated":
+        if (Array.isArray(props.todos)) this.emit("turn/plan/updated", { threadId: tid, turnId,
+          plan: props.todos.filter(t => t && t.status !== "cancelled").map(t => ({
+            step: t.content, status: t.status === "in_progress" ? "inProgress" : t.status,
+          })),
         });
+        return;
+      case "permission.asked":
+      case "question.asked":
+        this.emit("interaction/request", { threadId: tid, turnId, kind: type.split(".")[0], request: props });
+        return;
+      case "permission.replied":
+      case "question.replied":
+      case "question.rejected":
+        this.emit("interaction/resolved", { threadId: tid, turnId, kind: type.split(".")[0],
+          requestId: props.requestID, rejected: type === "question.rejected" || props.reply === "reject" });
+        return;
+      case "session.error":
+        this.failProviderRun(sessionId, run, props.error);
+        return;
+      case "message.updated": {
+        const info = props.info;
+        if (info?.role !== "assistant") return;
+        if (info.error) return this.failProviderRun(sessionId, run, info.error);
+        if (info.id) (run.assistantIds ||= new Set()).add(info.id);
+        return;
+      }
+      case "message.part.delta": {
+        if (props.field !== "text" || typeof props.delta !== "string" || !props.delta) return;
+        const id = props.partID;
+        if (typeof id !== "string" || !id) return;
+        // 重连时可能先到 delta。等片段类型确认后再投递，不能默认当成正文。
+        const parts = run.streamParts ||= new Map();
+        const stream = parts.get(id);
+        if (!stream) {
+          parts.set(id, { type: "", text: props.delta.slice(0, MAX_TEXT_BUFFER) });
+          return;
+        }
+        if (stream.type === "text") {
+          this.emitAnswerDelta(run, tid, props.delta);
+          return;
+        }
+        const delta = props.delta.slice(0, MAX_TEXT_BUFFER - stream.text.length);
+        if (!delta) return;
+        stream.text += delta;
+        if (stream.type === "reasoning") {
+          this.emit("item/reasoning/summaryTextDelta", { threadId: tid, turnId, itemId: id, delta });
+        }
         return;
       }
 
       case "message.part.updated": {
         const part = props.part || {};
         const partType = part.type;
-        if (partType === "text") {
-          // 正文走 message.part.delta 流式增量；这里只标记已有文本，
-          // 不直接 emit（updated 会带用户消息回显和完整正文，与 delta 重复）。
-          const full = typeof part.text === "string" ? part.text : "";
-          if (full) {
-            run.sawText = true;
-            if (!run.buffer) {
-              // delta 流未启动时用 updated 完整文本兜底（极少情况）
-              run.buffer = full;
-            }
+        if (partType === "step-finish") {
+          // idle can arrive before the POST response. Count each completed step once.
+          const usage = extractUsageTokenCounts(part);
+          if (!usage || !part.id || run.cacheStepIds.has(part.id)) return;
+          run.cacheStepIds.add(part.id);
+          const { input, cache } = part.tokens;
+          const step = splitCacheUsage(input, cache?.read, cache?.write);
+          if (!step) run.turnCache = null;
+          if (run.turnCache) {
+            run.turnCache.inputTokens += step.inputTokens;
+            run.turnCache.cachedInputTokens += step.cachedInputTokens;
           }
+          this.emit("thread/tokenUsage/updated", {
+            threadId: tid, turnId, tokenUsage: wrapUsageForCard(usage, run.modelWindow, run.turnCache),
+          });
           return;
         }
-
-        if (partType === "reasoning") {
-          // 记录 reasoning part id，后续该 part 的 delta 不当正文处理
-          if (typeof part.id === "string" && part.id) {
-            this.reasoningPartIds.add(part.id);
+        if (partType === "text" || partType === "reasoning") {
+          const id = part.id || partType + "-" + turnId;
+          const parts = run.streamParts ||= new Map();
+          const stream = parts.get(id) || { type: "", text: "" };
+          if (stream.type && stream.type !== partType) return;
+          const pending = stream.type ? "" : stream.text;
+          stream.type = partType;
+          parts.set(id, stream);
+          const full = typeof part.text === "string" ? part.text.slice(0, MAX_TEXT_BUFFER) : "";
+          if (partType === "text") {
+            // 只缓存确认属于助手的完整快照；updated 同样会带用户输入。
+            if (full && run.assistantIds?.has(part.messageID)) stream.snapshot = full;
+            if (pending) this.emitAnswerDelta(run, tid, pending);
+            stream.text = "";
+            return;
           }
-          if (typeof part.text === "string" && part.text) {
-            run.reasoningText = mergeReasoning(run.reasoningText, part.text);
-            if (run.reasoningText.length > 2400) {
-              run.reasoningText = run.reasoningText.slice(0, 2399) + "…";
-            }
-            this.emit("item/reasoning/summaryPartAdded", {
-              threadId: tid,
-              turnId,
-              item: { id: `reasoning-${turnId}`, type: "reasoning" },
-              summary: run.reasoningText,
-            });
-          }
+          // 首个快照可能为空或落后于增量。修订快照以整段替换，不能拼到旧版后。
+          if (!pending && (!full || stream.text === full || (!part.time?.end && stream.text.startsWith(full)))) return;
+          stream.text = pending && pending.startsWith(full) ? pending : full;
+          this.emit("item/reasoning/summaryPartAdded", {
+            threadId: tid, turnId, item: { id, type: "reasoning" }, summary: stream.text, replaceSummary: true,
+          });
           return;
         }
 
@@ -910,13 +1027,14 @@ class OpencodeRpcClient {
           if (status === "pending" || status === "running" || !run.toolItems.has(callID)) {
             if (!run.toolItems.has(callID)) {
               run.toolItems.set(callID, { id: callID, type, name: toolName, command });
+            } else if (command) {
+              run.toolItems.get(callID).command = command;
             }
             this.emit("item/started", {
               threadId: tid,
               turnId,
               item: run.toolItems.get(callID),
             });
-            return;
           }
 
           if (status === "completed" || status === "error") {
@@ -946,7 +1064,14 @@ class OpencodeRpcClient {
 
       case "session.status": {
         const statusType = props.status?.type;
-        if (statusType === "idle") {
+        if (statusType === "retry") {
+          const attempt = Number(props.status.attempt);
+          const detail = describeProviderFailure(props.status);
+          const step = Number.isSafeInteger(attempt) && attempt > 0 ? "第 " + attempt + " 次" : "";
+          this.emit("turn/progress", { threadId: tid, turnId,
+            event: { kind: "model_retry", title: "模型线路异常（" + detail + "），正在" + step + "重试。" },
+          });
+        } else if (statusType === "idle") {
           this.completeTurn(sessionId, run, tid, turnId);
         }
         return;
@@ -962,8 +1087,41 @@ class OpencodeRpcClient {
     }
   }
 
+  providerFailureText(error) {
+    return "OpenCode 模型线路异常（" + describeProviderFailure(error) + "）。请用 /model 切换线路或稍后重试。";
+  }
+
+  failProviderRun(sessionId, run, error) {
+    if (run.settled) return;
+    const reason = this.providerFailureText(error);
+    if (run.fail) return run.fail(reason);
+    run.settled = true;
+    this.running.delete(sessionId);
+    this.emit("turn/failed", { threadId: sessionId, turnId: run.turnId, error: { message: reason } });
+  }
+
+  emitAnswerDelta(run, threadId, delta) {
+    run.sawText = true;
+    run.buffer = (run.buffer + delta).slice(0, MAX_TEXT_BUFFER);
+    this.emit("item/agentMessage/delta", { threadId, turnId: run.turnId, delta });
+  }
+
   completeTurn(sessionId, run, tid, turnId) {
-    if (!run || run.settled) return;
+    if (!run || run.settled || run.cancelling) return;
+    if (!run.sawText) {
+      const snapshots = [...(run.streamParts?.values() || [])].map(p => p.snapshot).filter(Boolean);
+      if (snapshots.length) this.emitAnswerDelta(run, tid, snapshots.join("\n"));
+    }
+    if (!run.sawText && run.postPending) {
+      // idle 常常早于同步请求的最终答复。给迟到的正文一个有界窗口。
+      run.idleTimer ||= setTimeout(() => {
+        run.postPending = false;
+        this.completeTurn(sessionId, run, tid, turnId);
+      }, 2500);
+      return;
+    }
+    clearTimeout(run.idleTimer);
+    if (!run.sawText && run.fail) return run.fail("OpenCode 本轮没有返回正文，请稍后重试或用 /model 切换线路。");
     run.settled = true;
     if (run.firstTimer) clearTimeout(run.firstTimer);
     if (run.turnTimer) clearTimeout(run.turnTimer);
@@ -1078,6 +1236,8 @@ class OpencodeRpcClient {
     if (!normalized) return {};
     const run = this.running.get(normalized);
     if (run) {
+      run.cancelling = true;
+      clearTimeout(run.idleTimer);
       try {
         await fetch(`${this.serverUrl}/session/${normalized}/abort`, {
           method: "POST",
@@ -1116,16 +1276,6 @@ class OpencodeRpcClient {
   rejectAllPending() { this.killAll(); }
   getRequestTimeoutMs() { return 300000; }
   handleIncoming() {}
-}
-
-function mergeReasoning(current, incoming) {
-  const a = String(current || "").trim();
-  const b = String(incoming || "").trim();
-  if (!a) return b;
-  if (!b) return a;
-  if (a.includes(b)) return a;
-  if (b.includes(a)) return b;
-  return `${a}\n${b}`.trim();
 }
 
 function extractText(input) {

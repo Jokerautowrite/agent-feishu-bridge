@@ -126,6 +126,10 @@ class CodexProviderRouter {
     if (message && message.id != null && typeof message.method === "string") {
       this.requestProvider.set(String(message.id), provider);
     }
+    if ((message?.id != null && message.method) || message?.method === "serverRequest/resolved") {
+      message = { ...message, bridgeProvider: provider };
+      Object.defineProperty(message, "bridgeClient", { value: this.clients.get(provider) });
+    }
     const threadId = extractMessageThreadId(message);
     if (threadId) {
       this.threadProvider.set(threadId, provider);

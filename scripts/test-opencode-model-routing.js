@@ -102,6 +102,23 @@ async function testPromptSendsStructuredModel() {
       parts: [{ type: "text", text: "只回两个字：收到" }],
       model: { providerID: "5yuan", modelID: "deepseek-v4.1-flash" },
     });
+    const reports = [];
+    client.onMessage(({ method, params }) => {
+      if (method === "thread/tokenUsage/updated") reports.push(params.tokenUsage.turnCache);
+    });
+    const finish = (id, input, read, write) => client.handleSseEvent({
+      type: "message.part.updated",
+      properties: { part: { type: "step-finish", sessionID: "session-1", id, tokens: {
+        input, output: 42, cache: { read, write },
+      } } },
+    });
+    finish("step-1", 10, 80, 10);
+    finish("step-1", 10, 80, 10);
+    finish("step-2", 30, 270, 0);
+    assert.deepEqual(reports, [
+      { inputTokens: 100, cachedInputTokens: 80 },
+      { inputTokens: 400, cachedInputTokens: 350 },
+    ]);
     for (const run of client.running.values()) {
       clearTimeout(run.firstTimer);
       clearTimeout(run.turnTimer);

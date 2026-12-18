@@ -1,3 +1,6 @@
+const { withDeliveryHint } = require("../domain/attachments/delivery-hint");
+const cardFlow = require("../domain/interaction/card-flow");
+const { privateTasks } = require("../domain/interaction/task-progress");
 const messageNormalizers = require("../presentation/message/normalizers");
 const eventsRuntime = require("./codex-event-service");
 const attachmentRuntime = require("../domain/attachments/attachment-service");
@@ -90,6 +93,10 @@ async function onFeishuTextEvent(runtime, event) {
     if (!commandAllowed) {
       return;
     }
+    if (normalized.chatType === "p2p" && normalized.senderOpenId && privateTasks(runtime, normalized.chatId)
+      && ["测试卡片", "/cardtest"].includes(normalized.text.trim())) {
+      return cardFlow.preview(runtime, normalized);
+    }
     if (await runtime.dispatchTextCommand(normalized)) {
       return;
     }
@@ -141,7 +148,7 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
     // 图片消息 + 主模型纯文本（如 deepseek）→ 自动切换到视觉模型（CODEX_IM_IMAGE_VISION_MODEL），
     // 图片走 native 模式直接传给模型；视觉模型覆盖值随 normalized 下发到 turn/start。
     const visionModelOverride = String(runtime.config.imageVisionModel || "").trim();
-    if (isImageMessage && visionModelOverride && attachmentRuntime.isTextOnlyImageModel(
+    if (!runtime.config.modelGateway && isImageMessage && visionModelOverride && attachmentRuntime.isTextOnlyImageModel(
       activeModel,
       runtime.config.textOnlyImageModelPatterns
     )) {
@@ -179,6 +186,11 @@ async function followUpOrStartTurn(runtime, message) {
   const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
   const settling = runtime.settlingTurnByThreadId?.has(threadId);
   if (activeTurnId || settling || runtime.threadFollowUps?.has(threadId)) {
+    if (!settling && runtime.interactions?.hasWaiting(threadId, activeTurnId)) {
+      await runtime.sendInfoCardMessage({ chatId: normalized.chatId, replyToMessageId: normalized.messageId,
+        text: "本轮正在等交互结果，请使用原卡片，或发送 /stop 结束任务。" });
+      return;
+    }
     if (!settling && runtime.pendingApprovalByThreadId.has(threadId)) {
       const prompted = await runtime.sendApprovalPrompt({
         threadId,
@@ -540,7 +552,7 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
     await runtime.codex.steerTurn({
       threadId,
       expectedTurnId,
-      text: buildGroupSteerText(normalized),
+      text: withDeliveryHint(runtime, normalized, buildGroupSteerText(normalized)),
       attachments: normalized.attachments || [],
       clientUserMessageId: normalized.messageId,
     });

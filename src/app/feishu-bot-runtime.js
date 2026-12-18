@@ -1,3 +1,5 @@
+const { privateTasks } = require("../domain/interaction/task-progress");
+const { prepareMp4 } = require("../domain/attachments/mp4-delivery");
 const { restrictModels, policyCatalog } = require("../shared/model-policy");
 const { readConfig } = require("../infra/config/config");
 const { SessionStore } = require("../infra/storage/session-store");
@@ -116,7 +118,7 @@ class FeishuBotRuntime {
     const useProviderRouter = AGENT_BRIDGE_BACKEND === "codex"
       && config.codexProviders
       && Object.keys(config.codexProviders).length > 0;
-    if (AGENT_BRIDGE_BACKEND === "codex" && config.allowedModels?.length && !useProviderRouter) {
+    if (AGENT_BRIDGE_BACKEND === "codex" && (config.allowedModels?.length || config.modelGateway) && !useProviderRouter) {
       throw new Error("Pinned routes require a valid Codex provider configuration");
     }
     this.codex = useProviderRouter
@@ -358,7 +360,7 @@ class FeishuBotRuntime {
       cliError = error;
       models = [];
     }
-    if (!models.length && !this.config.allowedModels?.length && AGENT_BRIDGE_CAPABILITIES.opencodexModelFallback) {
+    if (!models.length && !this.config.modelGateway && !this.config.allowedModels?.length && AGENT_BRIDGE_CAPABILITIES.opencodexModelFallback) {
       const openCodexUrl = (
         this.config.opencodexModelsUrl
         || process.env.OPENCODEX_MODELS_URL
@@ -397,7 +399,7 @@ class FeishuBotRuntime {
     }
     this.sessionStore.setAvailableModelCatalog(models);
     const validatedDefaults = workspaceRuntime.validateDefaultCodexParamsConfig(this, models);
-    if (!validatedDefaults.model) {
+    if (!validatedDefaults.model && !this.config.modelGateway) {
       // 配置里的默认模型在 Magpie 新目录里不存在（改名/换路由组）。不拒绝启动
       // （这曾让桥连崩 9 次），而是当场采用目录里的后端默认模型，保证本进程内
       // 新绑定的工作区不会拿着一个必然 404 的模型 id 去发消息。
@@ -533,6 +535,7 @@ class FeishuBotRuntime {
       // An inactivity timeout is not a backend terminal event. Releasing a
       // queued thread here could start a follow-up before the old process exits.
       if (this.settlingTurnByThreadId?.has(threadId) || this.threadFollowUps?.has(threadId)) continue;
+      if (this.interactions?.hasWaiting(threadId, this.activeTurnIdByThreadId.get(threadId))) continue;
       const lastActivityAt = this.activeTurnLastActivityAtByThreadId?.get(threadId) || startedAt;
       if (!lastActivityAt || now - lastActivityAt < timeoutMs) {
         continue;
@@ -1196,7 +1199,19 @@ async function sendLocalAttachmentWithRuntime(runtime, {
       replyInThread,
     });
   }
+  let imageKey;
+  if (fileType === "mp4" && privateTasks(runtime, chatId)) {
+    const media = await prepareMp4(fileBuffer);
+    msgType = media.msgType;
+    duration = media.duration || null;
+    fileType = media.fileType || fileType;
+    if (media.cover) {
+      imageKey = await runtime.requireFeishuAdapter().uploadImage({ imageBuffer: media.cover }).catch(() => "");
+      if (!imageKey) { msgType = "file"; fileType = "stream"; duration = null; }
+    }
+  }
   return runtime.sendFileMessage({
+    imageKey,
     chatId,
     fileName,
     fileBuffer,

@@ -257,9 +257,15 @@ class SessionStore {
       ...this.getRecentThreadIdsForWorkspace(bindingKey, normalizedWorkspaceRoot),
     ].filter(Boolean))].slice(0, 3);
 
+    // Remember the selection on the outgoing thread, including the first switch after migration.
+    const outgoing = current.threadIdByWorkspaceRoot?.[normalizedWorkspaceRoot];
+    const params = current.codexParamsByWorkspaceRoot?.[normalizedWorkspaceRoot];
+    const snapshot = this.trackThreadModels && outgoing && outgoing !== threadId && params
+      ? { paramsByThread: { ...current.paramsByThread, [outgoing]: params } } : {};
     return this.updateBinding(bindingKey, {
       ...current,
       ...extra,
+      ...snapshot,
       activeWorkspaceRoot: normalizedWorkspaceRoot,
       threadIdByWorkspaceRoot,
       recentThreadIdsByWorkspaceRoot: {

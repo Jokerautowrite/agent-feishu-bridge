@@ -16,7 +16,7 @@ const expectedBackends = [
   "codex",
   "opencode",
   "claude",
-  "chuang",
+  "chuang", "chuang-os",
   "openclaw",
   "hermes",
   "grok",

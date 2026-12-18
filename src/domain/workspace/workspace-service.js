@@ -583,7 +583,10 @@ async function handleModelCommand(runtime, normalized) {
     return;
   }
 
-  const resolvedModel = resolveRequestedModel(availableModelsResult.models, rawModel);
+  // A shortened name may refer to multiple channels or to the independent rescue provider.
+  const resolvedModel = runtime.config?.modelGateway
+    ? availableModelsResult.models.find((item) => item.model === rawModel.trim())?.model
+    : resolveRequestedModel(availableModelsResult.models, rawModel);
   if (!resolvedModel) {
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -594,13 +597,40 @@ async function handleModelCommand(runtime, normalized) {
   }
 
   const current = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
-  runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, workspaceRoot, {
-    model: resolvedModel,
-    effort: current.effort || "",
-  });
+  // 换模型后旧的推理强度可能新模型不支持（opencode 免费 deepseek 只有 low/high/max，
+  // magpie 网关模型没有 variant）：只保留新模型声明支持的强度，否则清空，
+  // 免得界面显示一个发出去会被后端忽略的强度。
+  const resolvedEntry = availableModelsResult.models.find((item) => item.model === resolvedModel);
+  const nextEffort = runtime.config?.modelGateway
+    ? resolveRequestedEffort(resolvedEntry, current.effort || "")
+    : (current.effort || "");
+  const params = { model: resolvedModel, effort: nextEffort };
+  let fresh = false;
+  if (runtime.config?.modelGateway) {
+    const { queueWorkspaceThreadOperation, createWorkspaceThread } = require("../thread/thread-service");
+    const updated = await queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, async () => {
+      const id = runtime.sessionStore.getBinding(bindingKey)?.threadIdByWorkspaceRoot?.[workspaceRoot];
+      if (id && runtime.activeTurnIdByThreadId?.has(id)) return false;
+      const prior = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+      const previous = prior.model || runtime.config.defaultCodexModel;
+      fresh = Boolean(id && previous.split("/")[0] !== resolvedModel.split("/")[0]);
+      if (fresh) {
+        await createWorkspaceThread(runtime, { bindingKey, workspaceRoot, normalized, params });
+      } else {
+        runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, workspaceRoot, params);
+      }
+      return true;
+    });
+    if (!updated) {
+      return runtime.sendInfoCardMessage({ chatId: normalized.chatId, replyToMessageId: normalized.messageId,
+        text: "当前回合还在运行，模型未改动。请在结束后切换。" });
+    }
+  } else {
+    runtime.sessionStore.setCodexParamsForWorkspace(bindingKey, workspaceRoot, params);
+  }
   await runtime.showStatusPanel(normalized, {
     replyToMessageId: normalized.messageId,
-    noticeText: `已设置模型：${resolvedModel}`,
+    noticeText: `已设置模型：${resolvedModel}${fresh ? "（已为新供应商创建独立线程）" : ""}`,
   });
 }
 
@@ -931,7 +961,9 @@ function validateDefaultCodexParamsConfig(runtime, modelsInput) {
   }
 
   if (rawModel) {
-    result.model = resolveRequestedModel(models, rawModel);
+    result.model = runtime.config?.modelGateway
+      ? (models.some((item) => item.model === rawModel) ? rawModel : "")
+      : resolveRequestedModel(models, rawModel);
   }
 
   if (rawEffort) {
@@ -953,6 +985,8 @@ function validateDefaultCodexParamsConfig(runtime, modelsInput) {
  * 匹配不到就退回后端默认模型，保证“magpie 改了模型，桥自己跟上”。
  */
 function reconcileWorkspaceModelSelections(runtime, modelsInput) {
+  // A catalogue update must never change the user's fixed provider or model.
+  const gateway = runtime.config?.modelGateway;
   const models = Array.isArray(modelsInput) ? modelsInput : [];
   if (!models.length) {
     return { updated: 0, bindings: 0 };
@@ -977,6 +1011,15 @@ function reconcileWorkspaceModelSelections(runtime, modelsInput) {
     for (const workspaceRoot of Object.keys(paramsMap)) {
       const current = store.getCodexParamsForWorkspace(binding.bindingKey, workspaceRoot);
       if (!current.model) {
+        continue;
+      }
+      if (gateway) {
+        const target = gateway.legacy?.[current.model];
+        if (target && models.some((item) => item.model === target)) {
+          store.setCodexParamsForWorkspace(binding.bindingKey, workspaceRoot, { ...current, model: target });
+          updated += 1;
+          touchedBinding = true;
+        }
         continue;
       }
       const resolvedModel = resolveRequestedModel(models, current.model);

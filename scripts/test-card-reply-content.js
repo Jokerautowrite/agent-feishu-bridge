@@ -288,7 +288,7 @@ async function testPublicReasoningSummaryAppearsInCardKitPanel() {
   const toolPanel = cards[0].body.elements[0].elements[0].content;
   const thinkingPanel = cards[0].body.elements[1].elements[0].content;
   assert.match(toolPanel, /命令执行/);
-  assert.match(thinkingPanel, /模型公开推理摘要/);
+  assert.doesNotMatch(thinkingPanel, /启动判断|收口判断|思考量/);
   assert.match(thinkingPanel, /先核对当前运行状态/);
   assert.doesNotMatch(thinkingPanel, /实际执行记录/);
   assert.doesNotMatch(thinkingPanel, /命令执行/);

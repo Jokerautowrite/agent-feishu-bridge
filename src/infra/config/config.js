@@ -57,6 +57,8 @@ function readCodexProvidersConfig() {
 function readConfig() {
   const mode = process.argv[2] || "";
   const backend = (readEnv("AGENT_BRIDGE_BACKEND") || "codex").toLowerCase();
+  const gatewayFile = readEnv("AGENT_BRIDGE_MODEL_GATEWAY_FILE");
+  const modelGateway = gatewayFile ? JSON.parse(fs.readFileSync(gatewayFile, "utf8")) : null;
   const providerConfig = backend === "codex"
     ? readCodexProvidersConfig()
     : { providers: null, default: "", defaultModel: "", file: "" };
@@ -90,6 +92,7 @@ function readConfig() {
     codexCommand: readEnv("CODEX_IM_CODEX_COMMAND"),
     codexAppServerProfile: readEnv("CODEX_IM_CODEX_APP_SERVER_PROFILE"),
     defaultCodexModel: providerConfig.defaultModel || readEnv("CODEX_IM_DEFAULT_CODEX_MODEL"),
+    modelGateway,
     allowedModels: readListEnv("AGENT_BRIDGE_ALLOWED_MODELS"),
     extraCodexModels: readListEnv(readCompatEnv("AGENT_BRIDGE_EXTRA_CODEX_MODELS")),
     modelDisplayPrefix: readEnv("AGENT_BRIDGE_MODEL_DISPLAY_PREFIX"),

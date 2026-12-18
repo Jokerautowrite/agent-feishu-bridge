@@ -10,6 +10,7 @@
 const assert = require("node:assert/strict");
 const {
   handleEffortCommand,
+  handleModelCommand,
   loadAvailableModels,
   reconcileWorkspaceModelSelections,
   showStatusPanel,
@@ -362,6 +363,75 @@ function testReconcileLeavesValidSelectionsAlone() {
   assert.equal(result.updated, 0, "valid selections must not be touched");
 }
 
+async function testGatewayModelSwitchDropsUnsupportedEffort() {
+  const models = [
+    { id: "magpie/5yuan/deepseek-flash", model: "magpie/5yuan/deepseek-flash", supportedReasoningEfforts: [] },
+    {
+      id: "opencode/deepseek-v4.1-flash-free",
+      model: "opencode/deepseek-v4.1-flash-free",
+      supportedReasoningEfforts: ["low", "high", "max"],
+    },
+  ];
+  const paramsByWorkspace = { "/proj": { model: "magpie/5yuan/deepseek-flash", effort: "medium" } };
+  const infos = [];
+  let threadSeq = 0;
+  const runtime = {
+    config: {
+      modelGateway: {
+        url: "http://127.0.0.1:9/v1/models",
+        prefix: "magpie",
+        manual: ["opencode/deepseek-v4.1-flash-free"],
+        exclude: [],
+      },
+      defaultCodexModel: "magpie/5yuan/deepseek-flash",
+      modelCatalogTtlMs: 5 * 60 * 1000,
+    },
+    activeTurnIdByThreadId: new Map(),
+    resumedThreadIds: new Set(),
+    sessionStore: {
+      getAvailableModelCatalog: () => ({ models, updatedAt: new Date().toISOString() }),
+      getBinding: () => ({ threadIdByWorkspaceRoot: { "/proj": "thread-0" } }),
+      getCodexParamsForWorkspace: (_k, root) => paramsByWorkspace[root] || { model: "", effort: "" },
+      setCodexParamsForWorkspace: (_k, root, params) => { paramsByWorkspace[root] = params; },
+      setThreadIdForWorkspace: () => {},
+    },
+    codex: { startThread: async () => ({ result: { thread: { id: `thread-${++threadSeq}` } } }) },
+    resolveReplyToMessageId: () => "msg",
+    getBindingContext: () => ({ bindingKey: "chat", workspaceRoot: "/proj" }),
+    getCodexParamsForWorkspace: (_k, root) => paramsByWorkspace[root] || { model: "", effort: "" },
+    sendInfoCardMessage: async (message) => { infos.push(message); },
+    showStatusPanel: async () => {},
+    setPendingThreadContext: () => {},
+    setThreadBindingKey: () => {},
+    setThreadWorkspaceRoot: () => {},
+    buildModelValidationErrorText: () => "",
+  };
+
+  await handleModelCommand(runtime, {
+    chatId: "oc_group",
+    messageId: "m1",
+    text: "/model opencode/deepseek-v4.1-flash-free",
+  });
+  assert.deepEqual(
+    paramsByWorkspace["/proj"],
+    { model: "opencode/deepseek-v4.1-flash-free", effort: "" },
+    "an effort the newly selected model cannot run must be cleared, not silently kept",
+  );
+  assert.deepEqual(infos, []);
+
+  paramsByWorkspace["/proj"] = { model: "opencode/deepseek-v4.1-flash-free", effort: "high" };
+  await handleModelCommand(runtime, {
+    chatId: "oc_group",
+    messageId: "m2",
+    text: "/model opencode/deepseek-v4.1-flash-free",
+  });
+  assert.deepEqual(
+    paramsByWorkspace["/proj"],
+    { model: "opencode/deepseek-v4.1-flash-free", effort: "high" },
+    "a supported effort must survive re-selecting the same model",
+  );
+}
+
 function testImageModelsAreExcluded() {
   assert.equal(isChatModelId("5yuan/gpt-image-2"), false);
   assert.equal(isChatModelId("5yuan/gpt-image-2.6-flare-official"), false);
@@ -383,6 +453,7 @@ async function main() {
   testReconcileRewritesLegacyPrefixAndClearsDeadEffort();
   testReconcileFallsBackToBackendDefaultWhenModelVanished();
   testReconcileLeavesValidSelectionsAlone();
+  await testGatewayModelSwitchDropsUnsupportedEffort();
   testImageModelsAreExcluded();
   console.log("model catalog refresh fixtures ok");
 }
