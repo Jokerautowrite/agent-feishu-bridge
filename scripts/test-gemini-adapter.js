@@ -21,6 +21,14 @@ async function main() {
     buildGeminiArgs({ prompt: "inspect", accessMode: "group-readonly" }),
     ["--prompt", "inspect", "--output-format", "stream-json", "--approval-mode", "plan"]
   );
+  assert.deepStrictEqual(
+    buildGeminiArgs({ prompt: "relay", accessMode: "bot-relay" }),
+    ["--prompt", "relay", "--output-format", "stream-json", "--approval-mode", "plan"]
+  );
+  assert.deepStrictEqual(
+    buildGeminiArgs({ prompt: "relay-upper", accessMode: " Bot-Relay " }),
+    ["--prompt", "relay-upper", "--output-format", "stream-json", "--approval-mode", "plan"]
+  );
   const fullAccessArgs = buildGeminiArgs({
     prompt: "write",
     model: "gemini-2.5-pro",

@@ -15,6 +15,12 @@ const keys = [
   "AGENT_BRIDGE_CODEX_PROVIDERS_FILE",
   "AGENT_BRIDGE_DEFAULT_CODEX_MODEL",
   "CODEX_IM_DEFAULT_CODEX_MODEL",
+  "AGENT_BRIDGE_ATTACHMENTS_DIR",
+  "CODEX_IM_ATTACHMENTS_DIR",
+  "AGENT_BRIDGE_SESSIONS_FILE",
+  "CODEX_IM_SESSIONS_FILE",
+  "HOME",
+  "USERPROFILE",
 ];
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-runtime-config-"));
@@ -83,6 +89,43 @@ try {
     "claude",
     "new ledger namespace prefix wins over legacy prefix"
   );
+
+  const fixtureHome = path.join(fixtureDir, "home");
+  fs.mkdirSync(fixtureHome, { recursive: true });
+  process.env.HOME = fixtureHome;
+  process.env.USERPROFILE = fixtureHome;
+  const expectedAttachmentsDir = path.join(fixtureHome, ".local", "state", "agent-bridge", "attachments");
+  const expectedSessionsFile = path.join(fixtureHome, ".config", "agent-bridge", "sessions.json");
+  const legacySessionsFile = path.join(fixtureHome, ".codex-im", "sessions.json");
+
+  assert.strictEqual(readConfig().attachmentsDir, expectedAttachmentsDir);
+  assert.strictEqual(readConfig().sessionsFile, expectedSessionsFile);
+
+  fs.mkdirSync(path.dirname(legacySessionsFile), { recursive: true });
+  fs.writeFileSync(legacySessionsFile, "{}");
+  assert.strictEqual(
+    readConfig().sessionsFile,
+    legacySessionsFile,
+    "sessionsFile falls back to legacy ~/.codex-im/sessions.json when only legacy file exists"
+  );
+
+  fs.mkdirSync(path.dirname(expectedSessionsFile), { recursive: true });
+  fs.writeFileSync(expectedSessionsFile, "{}");
+  assert.strictEqual(
+    readConfig().sessionsFile,
+    expectedSessionsFile,
+    "sessionsFile prefers ~/.config/agent-bridge/sessions.json when both files exist"
+  );
+
+  process.env.CODEX_IM_SESSIONS_FILE = path.join(fixtureDir, "legacy-sessions.json");
+  assert.strictEqual(readConfig().sessionsFile, process.env.CODEX_IM_SESSIONS_FILE);
+  process.env.AGENT_BRIDGE_SESSIONS_FILE = path.join(fixtureDir, "modern-sessions.json");
+  assert.strictEqual(readConfig().sessionsFile, process.env.AGENT_BRIDGE_SESSIONS_FILE);
+
+  process.env.CODEX_IM_ATTACHMENTS_DIR = path.join(fixtureDir, "legacy-attachments");
+  assert.strictEqual(readConfig().attachmentsDir, process.env.CODEX_IM_ATTACHMENTS_DIR);
+  process.env.AGENT_BRIDGE_ATTACHMENTS_DIR = path.join(fixtureDir, "modern-attachments");
+  assert.strictEqual(readConfig().attachmentsDir, process.env.AGENT_BRIDGE_ATTACHMENTS_DIR);
 } finally {
   for (const [key, value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[key];

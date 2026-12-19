@@ -1,7 +1,7 @@
 const flow = require("../domain/interaction/card-flow");
 const { openCodeInteraction } = require("../infra/opencode/interaction-adapter");
 const { nativeInteraction, kinds } = require("../infra/codex/interaction-adapter");
-const { privateTasks, trackProgress } = require("../domain/interaction/task-progress");
+const { compactPrivateCard, privateTasks, trackProgress } = require("../domain/interaction/task-progress");
 const { taskUpdate } = require("../infra/codex/task-events");
 const codexMessageUtils = require("../infra/codex/message-utils");
 const attachmentDirectives = require("../domain/attachments/outbound-directive-service");
@@ -12,6 +12,7 @@ const MAX_TURN_FAILURE_CACHE_ENTRIES = 500;
 const MAX_REASONING_SUMMARY_LENGTH = 12000;
 const MAX_PAGED_SUMMARY_LENGTH = 32768;
 const reasoningDeltaTextByTraceEntry = new WeakMap();
+const INCREMENTAL_DELTA_BACKENDS = new Set(["opencode", "antigravity", "claude", "gemini", "chuang-os"]);
 const TURN_PROGRESS_METHODS = new Set([
   "item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta",
   "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
@@ -27,8 +28,19 @@ const TURN_PROGRESS_METHODS = new Set([
 
 async function handleStopCommand(runtime, normalized) {
   const { bindingKey, workspaceRoot } = runtime.getBindingContext(normalized);
-  const threadId = workspaceRoot ? runtime.resolveThreadIdForBinding(bindingKey, workspaceRoot) : null;
-  const turnId = threadId ? runtime.activeTurnIdByThreadId.get(threadId) || null : null;
+  const explicitThreadId = String(normalized?.threadId || "").trim();
+  const explicitTurnId = String(normalized?.requestId || "").trim();
+  const threadId = explicitThreadId || (workspaceRoot ? runtime.resolveThreadIdForBinding(bindingKey, workspaceRoot) : null);
+  const activeTurnIdForThread = threadId ? runtime.activeTurnIdByThreadId.get(threadId) || null : null;
+  if (explicitTurnId && activeTurnIdForThread && activeTurnIdForThread !== explicitTurnId) {
+    await runtime.sendInfoCardMessage({
+      chatId: normalized.chatId,
+      replyToMessageId: normalized.messageId,
+      text: "该任务已结束或已切换，无需重复停止。",
+    });
+    return;
+  }
+  const turnId = explicitTurnId || activeTurnIdForThread;
 
   if (!threadId) {
     await runtime.sendInfoCardMessage({
@@ -86,7 +98,7 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
     }
   }
   // 小创只将当前轮次的公开摘要送入卡片；丢弃结算后迟到或明显串轮的片段。
-  if (process.env.AGENT_BRIDGE_BACKEND === "chuang-os" && message?.method === "item/reasoning/summaryTextDelta") {
+  if ((runtime.backend || process.env.AGENT_BRIDGE_BACKEND) === "chuang-os" && message?.method === "item/reasoning/summaryTextDelta") {
     const params = message.params || {};
     const threadId = String(params.threadId || "").trim();
     const turnId = String(params.turnId || params.turn?.id || "").trim();
@@ -168,7 +180,8 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
   let settlement;
   if (settlingThreadId) {
     const settling = runtime.settlingTurnByThreadId ||= new Map();
-    if (settledTurnId && settling.get(settlingThreadId)?.turnId === settledTurnId) return;
+    const existingSettlement = settling.get(settlingThreadId);
+    if (existingSettlement && (!settledTurnId || !existingSettlement.turnId || existingSettlement.turnId === settledTurnId)) return;
     settlement = { turnId: settledTurnId };
     settling.set(settlingThreadId, settlement);
   }
@@ -179,7 +192,7 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
   const { threadId: taskThread, turnId: taskTurn } = message?.params || {};
   const progressChanged = taskTurn && runtime.activeTurnIdByThreadId.get(taskThread) === taskTurn
     && !runtime.settlingTurnByThreadId?.has(taskThread)
-    && privateTasks(runtime, runtime.pendingChatContextByThreadId.get(taskThread)?.chatId)
+    && compactPrivateCard(runtime, { chatId: runtime.pendingChatContextByThreadId.get(taskThread)?.chatId })
     && trackProgress(runtime, codexMessageUtils.buildRunKey(taskThread, taskTurn), taskUpdate(message, runtime.backend));
   const reasoningTraceChanged = trackLatestReasoningSummary(runtime, message)
     || trackTurnProgressReasoning(runtime, message);
@@ -558,7 +571,7 @@ function recordReasoningTrace(runtime, { threadId, turnId, itemId, summary, appe
   const index = trace.findIndex((entry) => entry?.itemId === normalizedItemId);
   const previousEntry = trace[index];
   const previous = previousEntry?.summary || "";
-  const paged = ["codex", "opencode", "chuang-os", "chuang"].includes(runtime.backend) && (appendDelta || replaceSummary);
+  const paged = ["codex", "opencode", "chuang-os", "chuang", "claude", "antigravity", "gemini"].includes(runtime.backend) && (appendDelta || replaceSummary);
   const limit = paged ? MAX_PAGED_SUMMARY_LENGTH : MAX_REASONING_SUMMARY_LENGTH;
   const prefix = appendDelta ? (reasoningDeltaTextByTraceEntry.get(previousEntry) ?? previous) : "";
   const raw = (prefix + summary).replace(/\u0000/g, "").trimStart().slice(0, paged ? 102_400 : limit + 1);
@@ -642,7 +655,7 @@ function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
   const currentRunKey = runtime.currentRunKeyByThreadId.get(threadId) || "";
   if (!runtime.replyCardByRunKey.has(runKey) && !runtime.replyCardByRunKey.has(currentRunKey)) {
     // 公开摘要可能早于首段正文：沿用正常的合并刷新，不把摘要写入答案。
-    const firstPrivateSummary = ["codex", "chuang-os", "opencode"].includes(runtime.backend || process.env.AGENT_BRIDGE_BACKEND || "codex")
+    const firstPrivateSummary = ["codex", "chuang-os", "opencode", "claude", "antigravity", "gemini"].includes(runtime.backend || process.env.AGENT_BRIDGE_BACKEND || "codex")
       && runtime.activeTurnIdByThreadId.get(threadId) === turnId
       && !runtime.settlingTurnByThreadId?.has(threadId)
       && (runtime.interactions?.hasWaiting(threadId, turnId) || runtime.taskProgressByRunKey?.has(runKey) || runtime.reasoningTraceByRunKey?.get(runKey)?.length || runtime.toolTraceByRunKey?.get(runKey)?.length)
@@ -890,7 +903,9 @@ async function deliverToFeishu(runtime, event) {
     // Codex can send the final snapshot and turn/completed in one read.
     // Commit ordinary text synchronously before the completion flush starts.
     const privateOpenCode = runtime.backend === "opencode" && privateTasks(runtime, event.payload.chatId);
-    const plain = (runtime.backend === "codex" || privateOpenCode) && !attachmentDirectives.extractSendDirectives(event.payload.text).length;
+    const incrementalDelta = INCREMENTAL_DELTA_BACKENDS.has(runtime.backend) && event.payload.mode === "delta";
+    const hasSendDirective = attachmentDirectives.extractSendDirectives(event.payload.text).length > 0;
+    const plain = (runtime.backend === "codex" || privateOpenCode || incrementalDelta) && !hasSendDirective;
     const attachmentResult = plain ? { text: event.payload.text, sent: 0 }
       : await attachmentDirectives.handleOutboundAttachmentDirectives(runtime, {
         threadId: event.payload.threadId,
@@ -901,10 +916,10 @@ async function deliverToFeishu(runtime, event) {
     if (!attachmentResult.text && attachmentResult.sent > 0) {
       return;
     }
-    // OpenCode 按增量切分正文。普通片段保留边界空白，附件指令仍只用过滤后的文字。
+    // 增量流式后端按增量切分正文。普通片段保留边界空白与换行，附件指令仍只用过滤后的文字。
     const openCodeDelta = runtime.backend === "opencode" && event.payload.mode === "delta";
-    const preserveDelta = openCodeDelta && typeof event.payload.text === "string"
-      && attachmentResult.text === event.payload.text.trim() && !attachmentResult.sent;
+    const preserveDelta = incrementalDelta && typeof event.payload.text === "string"
+      && (plain || (attachmentResult.text === event.payload.text.trim() && !attachmentResult.sent));
     const progressRunKey = runtime.progressRunKeyByThreadId.get(event.payload.threadId) || "";
     const replyRunKey = codexMessageUtils.buildRunKey(
       event.payload.threadId,
@@ -914,23 +929,49 @@ async function deliverToFeishu(runtime, event) {
     if (deltaStartsFreshReply) {
       runtime.progressRunKeyByThreadId.delete(event.payload.threadId);
     }
+    const replyContext = runtime.pendingChatContextByThreadId?.get?.(event.payload.threadId)
+      || runtime.goalReplyContextByThreadId?.get?.(event.payload.threadId);
+    const chatType = typeof runtime.resolveChatType === "function"
+      ? runtime.resolveChatType(event.payload.chatId)
+      : (replyContext?.chatType || "");
+    const isGroup = chatType === "group";
+    const isPlainExternalGroup = isGroup && replyContext?.isExternalGroup === true
+      && runtime.config?.externalGroupPlainText !== false;
+    const streamEnabled = isPlainExternalGroup
+      ? false
+      : isGroup
+        ? Boolean(runtime.config?.feishuGroupStreamingOutput)
+        : Boolean(runtime.config?.feishuStreamingOutput);
     await runtime.upsertAssistantReplyCard({
       threadId: event.payload.threadId,
       turnId: event.payload.turnId,
       chatId: event.payload.chatId,
       text: privateOpenCode && openCodeDelta ? attachmentDirectives.stripSendDirectives(event.payload.text, false)
         : preserveDelta ? event.payload.text : attachmentResult.text,
-      mode: openCodeDelta ? "append_delta" : event.payload.mode || "delta",
+      mode: incrementalDelta ? "append_delta" : event.payload.mode || "delta",
       resetText: deltaStartsFreshReply,
       state: "streaming",
-      deferFlush: !runtime.config.feishuStreamingOutput,
+      deferFlush: !streamEnabled,
     });
     return;
   }
 
   if (event.type === "im.run_state") {
+    const replyContext = runtime.pendingChatContextByThreadId?.get?.(event.payload.threadId)
+      || runtime.goalReplyContextByThreadId?.get?.(event.payload.threadId);
+    const chatType = typeof runtime.resolveChatType === "function"
+      ? runtime.resolveChatType(event.payload.chatId)
+      : (replyContext?.chatType || "");
+    const isGroup = chatType === "group";
+    const isPlainExternalGroup = isGroup && replyContext?.isExternalGroup === true
+      && runtime.config?.externalGroupPlainText !== false;
+    const streamEnabled = isPlainExternalGroup
+      ? false
+      : isGroup
+        ? Boolean(runtime.config?.feishuGroupStreamingOutput)
+        : Boolean(runtime.config?.feishuStreamingOutput);
     if (event.payload.state === "streaming") {
-      if (!runtime.config.feishuStreamingOutput) {
+      if (!streamEnabled) {
         return;
       }
       await runtime.upsertAssistantReplyCard({
@@ -943,12 +984,38 @@ async function deliverToFeishu(runtime, event) {
       const inboundMessageId = runtime.pendingChatContextByThreadId
         .get(event.payload.threadId)?.messageId || "";
       try {
-        let delivery = await runtime.upsertAssistantReplyCard({
-          threadId: event.payload.threadId,
-          turnId: event.payload.turnId,
-          chatId: event.payload.chatId,
-          state: "completed",
-        });
+        let delivery;
+        if (isPlainExternalGroup && typeof runtime.requireFeishuAdapter === "function") {
+          const runKey = codexMessageUtils.buildRunKey(event.payload.threadId, event.payload.turnId);
+          const entry = runtime.replyCardByRunKey?.get?.(runKey);
+          const plainText = String(entry?.text || event.payload.text || "").trim();
+          if (plainText) {
+            const adapter = runtime.requireFeishuAdapter();
+            const resp = typeof adapter.sendTextMessage === "function"
+              ? await adapter.sendTextMessage({
+                chatId: event.payload.chatId,
+                text: plainText,
+                replyToMessageId: inboundMessageId || "",
+              })
+              : await adapter.sendResourceMessage({
+                chatId: event.payload.chatId,
+                replyToMessageId: inboundMessageId || "",
+                msgType: "text",
+                content: JSON.stringify({ text: plainText }),
+              });
+            delivery = { providerReceipt: codexMessageUtils.extractCreatedMessageId(resp) };
+            runtime.disposeReplyRunState?.(runKey, event.payload.threadId);
+          } else {
+            delivery = { providerReceipt: "" };
+          }
+        } else {
+          delivery = await runtime.upsertAssistantReplyCard({
+            threadId: event.payload.threadId,
+            turnId: event.payload.turnId,
+            chatId: event.payload.chatId,
+            state: "completed",
+          });
+        }
         let providerReceipt = String(delivery?.providerReceipt || "").trim();
         if (providerReceipt) { await runtime.deliveryReceipts.recordOutboundCompletion({
           inboundMessageId,

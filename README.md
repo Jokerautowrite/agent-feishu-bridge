@@ -2,9 +2,9 @@
 
 把本地运行的 AI Agent 接入飞书 / Lark，在聊天窗口中远程使用项目绑定、会话管理、流式回复、工具状态、审批和文件传输能力。
 
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=node.js&logoColor=white)](package.json)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5.0-339933?logo=node.js&logoColor=white)](package.json)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#快速开始)
-[![Backends](https://img.shields.io/badge/backends-8-purple)](#支持的-agent-后端)
+[![Backends](https://img.shields.io/badge/backends-7-purple)](#支持的-agent-后端)
 [![License](https://img.shields.io/badge/license-custom-lightgrey)](LICENSE)
 
 ```text
@@ -42,10 +42,9 @@ agent-feishu-bridge
 | OpenCode | `opencode` | OpenCode SDK + SSE | 安装 OpenCode，并运行 `opencode serve` |
 | Claude Code | `claude` | `claude -p --output-format stream-json` | 安装并登录 Claude Code |
 | Chuang | `chuang` | app-server Unix socket | 启动 Chuang app-server 并设置 socket |
-| OpenClaw | `openclaw` | `openclaw agent --json` | 安装并完成 OpenClaw 配置 |
-| Hermes Agent | `hermes` | `hermes chat --quiet` | 安装并完成 Hermes Agent 配置 |
-| Grok | `grok` | `grok -p --output-format streaming-json` | 安装并登录 Grok CLI |
+| Chuang OS | `chuang-os` | app-server Unix socket | 启动 Chuang OS app-server 并设置 `CHUANG_OS_SOCKET` |
 | Gemini CLI | `gemini` | `gemini --prompt --output-format stream-json` | 安装并登录 Gemini CLI |
+| Antigravity CLI | `antigravity` | `agy --print --output-format stream-json` | 在同一运行环境中验证 `agy models` 和单轮问答 |
 
 默认后端是 `codex`。旧变量 `OPENCODE_BRIDGE_BACKEND`、`CLAUDE_BRIDGE_BACKEND` 和 `CHUANG_BRIDGE_BACKEND` 仍可兼容读取；新部署建议统一使用 `AGENT_BRIDGE_BACKEND`。
 
@@ -61,7 +60,7 @@ agent-feishu-bridge
 开始前需要：
 
 - Git
-- Node.js 18 或更高版本
+- Node.js 22.5.0 或更高版本
 - 一个已安装并可在终端运行的 Agent CLI
 - 一个飞书企业自建应用
 
@@ -201,27 +200,22 @@ CLAUDE_BRIDGE_MODEL=
 # Chuang
 CHUANG_AGENT_SOCKET=/path/to/chuang.sock
 
-# OpenClaw
-AGENT_BRIDGE_OPENCLAW_COMMAND=openclaw
-OPENCLAW_MODEL=
-
-# Hermes Agent
-AGENT_BRIDGE_HERMES_COMMAND=hermes
-HERMES_MODEL=
-
-# Grok
-GROK_COMMAND=grok
-GROK_MODEL=grok-4.5
-GROK_MODELS=grok-4.5,grok-4.6
+# Chuang OS
+CHUANG_OS_SOCKET=/path/to/chuang-os-app-server.sock
 
 # Gemini CLI
 AGENT_BRIDGE_GEMINI_COMMAND=gemini
 GEMINI_MODEL=
+
+# Antigravity CLI
+AGENT_BRIDGE_ANTIGRAVITY_COMMAND=agy
 ```
 
 Gemini 后端使用官方的 [Headless / stream-json 协议](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/headless.md)。先按[官方安装说明](https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/installation.mdx)安装并运行一次 `gemini` 完成登录，再设置 `AGENT_BRIDGE_BACKEND=gemini`。
 
 Gemini 的无界面模式无法把终端交互式确认原样转发到飞书。桥默认保留 Gemini 的安全审批策略，群聊普通成员强制使用 `--approval-mode plan`；只有当项目访问模式明确设置为 `full-access` 时，适配器才会传入 `--approval-mode yolo`。请只在可信私聊和可信工作区中启用完整访问。
+
+Antigravity 使用 `AGENT_BRIDGE_BACKEND=antigravity`，不要把 Gemini CLI 的命令改成 `agy`。两者的会话标识和流式消息格式不同。模型和强度取自 `agy models`；配置默认值时，把模型 ID 与强度分开，例如 `AGENT_BRIDGE_DEFAULT_CODEX_MODEL=gemini-4-neon`、`AGENT_BRIDGE_DEFAULT_CODEX_EFFORT=medium`。每个实例使用独立会话文件。同一飞书应用只启用一个收件入口；复用已有应用时，先确认旧入口已停止收件。`agy` 单轮模式不转发权限审批，默认启用终端沙箱。仅在专用管理员私聊实例（`AGENT_BRIDGE_PRIVATE_ADMIN_ONLY=1` 且设置 `AGENT_BRIDGE_ADMIN_OPEN_IDS`）中，选择 `full-access` 才会关闭终端沙箱并自动批准工具请求。严格只读的群聊请求仍会被拒绝。
 
 配置加载顺序：
 

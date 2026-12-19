@@ -1,3 +1,4 @@
+const os = require("os");
 const { privateTasks } = require("../interaction/task-progress");
 const fs = require("fs");
 const path = require("path");
@@ -78,7 +79,7 @@ function extractPendingAttachments(normalized, expectedKind = "") {
 
 function buildAttachmentCachePath(config, normalized, attachment) {
   const rootDir = config.attachmentsDir
-    || path.join(process.env.HOME || "", ".codex-feishu-bridge", "attachments");
+    || path.join(os.homedir(), ".local", "state", "agent-bridge", "attachments");
   const day = normalizeDay(normalized.receivedAt);
   const messageId = sanitizePathPart(normalized.messageId || "message");
   const resourceKey = sanitizePathPart(attachment.resourceKey || attachment.kind || "attachment");

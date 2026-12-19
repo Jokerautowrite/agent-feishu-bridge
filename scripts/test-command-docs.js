@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { buildHelpCardText, buildWelcomeCard } = require("../src/presentation/card/builders");
-const { normalizeFeishuTextEvent } = require("../src/presentation/message/normalizers");
+const { normalizeFeishuTextEvent, parseCommand } = require("../src/presentation/message/normalizers");
+const { extractBindPath, extractModelValue } = require("../src/shared/command-parsing");
 const { dispatchTextCommand } = require("../src/app/command-dispatcher");
 const { sendApprovalPrompt } = require("../src/domain/approval/approval-service");
 
@@ -25,10 +26,31 @@ assert.match(welcome, /飞书应用必备配置/);
 
 for (const installer of ["install.ps1", "install.sh"]) {
   const content = fs.readFileSync(path.join(root, installer), "utf8");
+  assert.match(content, /antigravity/, `${installer} should offer the Antigravity backend`);
   assert.match(content, /gemini/, `${installer} should offer the Gemini backend`);
 }
 
 assert.match(buildHelpCardText(), /\/goal resume/);
+
+// /antigravity 命令前缀解析回归测试
+assert.equal(parseCommand("/antigravity new"), "new");
+assert.equal(parseCommand("/antigravity model gemini-2.5-pro"), "model");
+assert.equal(parseCommand("/antigravity bind /workspace/demo"), "bind");
+assert.equal(parseCommand("/antigravity"), "unknown_command");
+assert.equal(parseCommand("/antigravity unknown"), "unknown_command");
+assert.equal(extractModelValue("/antigravity model gemini-2.5-pro"), "gemini-2.5-pro");
+assert.equal(extractBindPath("/antigravity bind /workspace/demo"), "/workspace/demo");
+const agNormalized = normalizeFeishuTextEvent({
+  sender: { sender_type: "user", sender_id: { open_id: "synthetic-owner" } },
+  message: {
+    chat_id: "private-chat",
+    chat_type: "p2p",
+    message_type: "text",
+    message_id: "ag-msg",
+    content: JSON.stringify({ text: "/antigravity bind /workspace/demo" }),
+  },
+}, {});
+assert.equal(agNormalized.command, "bind");
 
 async function testGoalCommands() {
   const calls = [];

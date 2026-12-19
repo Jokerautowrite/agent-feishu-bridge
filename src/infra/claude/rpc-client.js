@@ -15,6 +15,7 @@
  * Claude 侧用 `claude -p --output-format stream-json`，把流式事件翻成上面那套。
  */
 const { spawn } = require("child_process");
+const { StringDecoder } = require("string_decoder");
 const { randomUUID } = require("crypto");
 const path = require("path");
 const os = require("os");
@@ -458,6 +459,7 @@ class ClaudeRpcClient {
       ? opts.magpieModels
       : Array.isArray(opts.ccSwitchModels) ? opts.ccSwitchModels : null;
     this.settingsFile = opts.settingsFile || CLAUDE_SETTINGS_FILE;
+    this.defaultSupportedReasoningEfforts = [...SUPPORTED_EFFORTS];
     this.allowedModels = Array.isArray(opts.allowedModels)
       ? opts.allowedModels
       : readClaudeAllowedModels(this.settingsFile);
@@ -526,8 +528,12 @@ class ClaudeRpcClient {
   async listModels() {
     const configuredModel = cliModelId(this.model);
     const magpieModels = await this.loadMagpieModels();
-    let catalog = magpieModels
-      .filter((item) => claudeModelMatchesAllowed(item, this.allowedModels, configuredModel));
+    const gatewayControlled = Boolean(
+      this.env.AGENT_BRIDGE_MODEL_GATEWAY_FILE || this.env.AGENT_BRIDGE_MODEL_GATEWAY_URL
+    );
+    let catalog = gatewayControlled
+      ? magpieModels.filter((item) => !INTERNAL_AUTO_MODEL_RE.test(String(item?.id || "")))
+      : magpieModels.filter((item) => claudeModelMatchesAllowed(item, this.allowedModels, configuredModel));
     // 白名单（Claude Code settings.json 的 availableModels）是历史静态副本：
     // Magpie 换过模型/路由组后它一个都对不上。这种情况下以 Magpie 为准，
     // 回退到完整目录，避免选择器被清空——否则连当前模型都选不回来。
@@ -715,7 +721,11 @@ class ClaudeRpcClient {
     }
     const normalizedEffort = normalizeEffort(effort);
     if (normalizedEffort) args.push("--effort", normalizedEffort);
-    if (isFullAccess(accessMode)) args.push("--dangerously-skip-permissions");
+    if (isReadOnlyAccessMode(accessMode)) {
+      args.push("--permission-mode", "plan", "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit");
+    } else if (isFullAccess(accessMode)) {
+      args.push("--dangerously-skip-permissions");
+    }
     if (st.sessionId) args.push("--resume", st.sessionId);
 
     this.emit("turn/started", { threadId: tid, turnId });
@@ -771,10 +781,10 @@ class ClaudeRpcClient {
     );
     const clearFirst = () => { if (firstTimer) { clearTimeout(firstTimer); firstTimer = null; } };
 
-    child.stdout.on("data", (chunk) => {
-      if (termination) return;
-      clearFirst();                       // 有任何输出就说明后端活着
-      buf += chunk.toString("utf8");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const drainStdoutLines = (flush = false) => {
+      if (flush) buf += stdoutDecoder.end();
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -783,17 +793,36 @@ class ClaudeRpcClient {
         let ev; try { ev = JSON.parse(line); } catch { continue; }
         sawText = this.translate(ev, tid, turnId, st, openItems) || sawText;
       }
+      if (flush) {
+        const tail = buf.trim();
+        buf = "";
+        if (tail) {
+          try {
+            const ev = JSON.parse(tail);
+            sawText = this.translate(ev, tid, turnId, st, openItems) || sawText;
+          } catch {}
+        }
+      }
+    };
+    child.stdout.on("data", (chunk) => {
+      if (termination) return;
+      clearFirst();                       // 有任何输出就说明后端活着
+      buf += stdoutDecoder.write(chunk);
+      drainStdoutLines(false);
     });
 
     let stderr = "";
-    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+    child.stderr.on("data", (c) => { stderr += stderrDecoder.write(c); });
 
     child.on("close", (code) => {
+      if (!termination) drainStdoutLines(true);
+      stderr += stderrDecoder.end();
       clearFirst(); clearTimeout(turnTimer); clearTimeout(killTimer);
       if (this.running.get(tid) !== entry) return;
       this.running.delete(tid);
-      for (const [id, type] of openItems) {
-        this.emit("item/completed", { threadId: tid, turnId, item: { id, type } });
+      for (const [id, info] of openItems) {
+        const meta = typeof info === "string" ? { type: info } : info;
+        this.emit("item/completed", { threadId: tid, turnId, item: { id, ...meta } });
       }
       if (termination?.method === "turn/cancelled") {
         this.emit("turn/cancelled", { threadId: tid, turnId });
@@ -868,13 +897,24 @@ class ClaudeRpcClient {
         });
         return true;
       }
+      if (d?.type === "thinking_delta" && d.thinking) {
+        st.streamedThinkingTurnId = turnId;
+        this.emit("item/reasoning/summaryTextDelta", {
+          threadId, turnId, itemId: `claude-think-${turnId}-${ev.event?.index ?? 0}`, delta: d.thinking,
+        });
+        return false;
+      }
       return false;
     }
 
     if (t === "assistant") {
       let produced = false;
       for (const c of ev.message?.content || []) {
-        if (c.type === "text" && c.text) {
+        if (c.type === "thinking" && c.thinking && st.streamedThinkingTurnId !== turnId) {
+          this.emit("item/reasoning/summaryPartAdded", {
+            threadId, turnId, itemId: `claude-think-${turnId}`, summary: c.thinking, replaceSummary: true,
+          });
+        } else if (c.type === "text" && c.text) {
           this.emit("item/completed", {
             threadId, turnId,
             item: { id: `msg-${turnId}`, type: "agentMessage", text: c.text },
@@ -885,23 +925,28 @@ class ClaudeRpcClient {
           const id = c.id || randomUUID();
           const isShell = /^(Bash|BashOutput)$/.test(c.name);
           const type = isShell ? "commandExecution" : "mcpToolCall";
+          const command = isShell ? String(c.input?.command || "").slice(0, 400) : undefined;
           this.emit("item/started", {
             threadId, turnId,
             item: {
               id, type, name: c.name,
-              command: isShell ? String(c.input?.command || "").slice(0, 400) : undefined,
+              command,
               arguments: isShell ? undefined : c.input,
             },
           });
-          openItems.set(id, type);
+          openItems.set(id, { type, name: c.name, ...(command !== undefined ? { command } : {}) });
         }
       }
       const u = ev.message?.usage;
       if (u) {
+        const liveStepTokens = Number(u.input_tokens || 0)
+          + Number(u.cache_read_input_tokens || 0)
+          + Number(u.cache_creation_input_tokens || 0)
+          + Number(u.output_tokens || 0);
         this.emit("thread/tokenUsage/updated", {
           threadId, turnId,
           tokenUsage: buildCardUsage(
-            { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0 },
+            { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0, totalTokens: liveStepTokens },
             st.contextWindow || 0
           ),
         });
@@ -912,11 +957,12 @@ class ClaudeRpcClient {
     if (t === "user") {
       for (const c of ev.message?.content || []) {
         if (c.type === "tool_result" && openItems.has(c.tool_use_id)) {
-          const type = openItems.get(c.tool_use_id);
+          const info = openItems.get(c.tool_use_id);
+          const meta = typeof info === "string" ? { type: info } : info;
           this.emit("item/completed", {
             threadId, turnId,
             item: {
-              id: c.tool_use_id, type,
+              id: c.tool_use_id, ...meta,
               output: typeof c.content === "string" ? c.content.slice(0, 2000) : undefined,
               status: c.is_error ? "failed" : "completed",
             },
@@ -995,9 +1041,11 @@ class ClaudeRpcClient {
       case "turn/start": return this.sendUserMessage({
         threadId: params?.threadId,
         text: extractText(params?.input),
+        attachments: params?.attachments || [],
         model: params?.model,
         effort: params?.effort,
         accessMode: params?.accessMode,
+        workspaceRoot: params?.workspaceRoot || "",
       });
       case "turn/interrupt": return this.interrupt(params?.threadId, params?.turnId);
       default: this.log(`unhandled method ${method}`); return {};
@@ -1037,6 +1085,11 @@ class ClaudeRpcClient {
 function normalizeEffort(value) {
   const normalized = String(value || "").trim().toLowerCase();
   return SUPPORTED_EFFORTS.has(normalized) ? normalized : "";
+}
+
+function isReadOnlyAccessMode(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  return normalized === "group-readonly" || normalized === "bot-relay";
 }
 
 function isFullAccess(value) {

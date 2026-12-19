@@ -6,10 +6,42 @@ const eventsRuntime = require("./codex-event-service");
 const attachmentRuntime = require("../domain/attachments/attachment-service");
 const groupService = require("../domain/group/group-service");
 const groupSecurity = require("../domain/group/group-security");
+const teamGroup = require("../domain/group/team-group");
 const { formatFailureText } = require("../shared/error-text");
 const { queueWorkspaceThreadOperation } = require("../domain/thread/thread-service");
 
 async function onFeishuTextEvent(runtime, event) {
+  if (runtime.config?.privateAdminOnly) {
+    const sender = event?.sender?.sender_id?.open_id;
+    const chatId = event?.message?.chat_id || "";
+    const chatType = event?.message?.chat_type || "";
+    const senderType = event?.sender?.sender_type || "";
+    const allowedTeamGroup = Array.isArray(runtime.config.privateAdminGroupChats)
+      && runtime.config.privateAdminGroupChats.includes(chatId);
+    const isAdminUser = sender && Array.isArray(runtime.config.adminOpenIds)
+      && runtime.config.adminOpenIds.includes(sender);
+    const allowOwner = senderType === "user" && isAdminUser
+      && (chatType === "p2p" || (chatType === "group" && allowedTeamGroup));
+    const isPeerBotSender = senderType === "app" || senderType === "bot";
+    const botAllowlist = resolveTeamBotAllowlist(runtime.config);
+    const normalizedSender = String(sender || "").trim();
+    const allowPeerBot = chatType === "group" && allowedTeamGroup
+      && isPeerBotSender
+      && Boolean(runtime.config.teamGroupBotRelay)
+      && teamGroup.isTeamGroup(runtime.config, chatId)
+      && botAllowlist.length > 0
+      && Boolean(normalizedSender)
+      && botAllowlist.includes(normalizedSender);
+    if (!allowOwner && !allowPeerBot) {
+      if (chatType === "group" && allowedTeamGroup) {
+        console.log(
+          `[codex-im] team-group seen (privateAdminOnly filtered) chat=${chatId} `
+          + `senderType=${senderType} openId=${sender || "-"} userId=${event?.sender?.sender_id?.user_id || "-"}`
+        );
+      }
+      return;
+    }
+  }
   let normalized = messageNormalizers.normalizeFeishuTextEvent(event, runtime.config);
   if (!normalized) {
     return;
@@ -37,6 +69,7 @@ async function onFeishuTextEvent(runtime, event) {
         text: normalized.text,
         hour: new Date().getHours(),
         recentCount: recentMessageCountForSender(normalized.senderId),
+        keywords: runtime.config?.groupMaliciousKeywords,
       });
       if (normalized.isGroupAdmin) {
         console.warn(
@@ -101,10 +134,13 @@ async function onFeishuTextEvent(runtime, event) {
       return;
     }
     const hook = runtime.extensions?.privateText;
+    // A private hook may have its own operators without granting group admin rights.
+    const hookSenders = runtime.config?.privateTextHookOpenIds?.length
+      ? runtime.config.privateTextHookOpenIds : runtime.config?.adminOpenIds;
     if (typeof hook === 'function' && normalized.chatType === 'p2p' &&
         event.message?.message_type === 'text' && event.sender?.sender_type === 'user' &&
         event.sender?.sender_id?.open_id === normalized.senderId && normalized.senderId &&
-        Array.isArray(runtime.config.adminOpenIds) && runtime.config.adminOpenIds.includes(normalized.senderId) &&
+        Array.isArray(hookSenders) && hookSenders.includes(normalized.senderId) &&
         normalized.chatId && normalized.messageId) {
       const reply = await hook({
         sender: normalized.senderId, chat: normalized.chatId, message: normalized.messageId,
@@ -133,6 +169,20 @@ async function onFeishuTextEvent(runtime, event) {
     return;
   }
   const { bindingKey, workspaceRoot } = workspaceContext;
+  if (
+    normalized.chatType === "group"
+    && teamGroup.isTeamGroup(runtime.config, normalized.chatId)
+    && !hasAttachmentPayload
+  ) {
+    const prefix = teamGroup.buildTeamContextPrefix(
+      runtime.config,
+      normalized.chatId,
+      normalized.messageId
+    );
+    if (prefix) {
+      normalized.text = `${prefix}${normalized.text}`;
+    }
+  }
   return queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, () => (
     sendWorkspaceMessage(runtime, normalized, workspaceContext, hasAttachmentPayload)
   ));
@@ -233,11 +283,16 @@ async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normaliz
     runtime.setPendingThreadContext(threadId, normalized);
   }
 
-  try {
-    await runtime.addPendingReaction(bindingKey, normalized.messageId);
-  } catch (error) {
-    if (!replay) throw error;
-    console.warn(`[codex-im] failed to add reaction for follow-up: ${error.message}`);
+  const isPlainExternalGroup = normalized?.chatType === "group"
+    && normalized?.isExternalGroup === true
+    && runtime.config?.externalGroupPlainText !== false;
+  if (!isPlainExternalGroup) {
+    try {
+      await runtime.addPendingReaction(bindingKey, normalized.messageId);
+    } catch (error) {
+      if (!replay) throw error;
+      console.warn(`[codex-im] failed to add reaction for follow-up: ${error.message}`);
+    }
   }
 
   let resolvedThreadId = null;
@@ -355,6 +410,12 @@ async function enrichGroupSenderIdentity(runtime, normalized) {
   return normalized;
 }
 
+function resolveTeamBotAllowlist(config) {
+  return Array.isArray(config?.teamGroupBotOpenIds)
+    ? config.teamGroupBotOpenIds.map((id) => String(id || "").trim()).filter(Boolean)
+    : [];
+}
+
 /**
  * 取某个群聊配置的发送者白名单（未配置则返回 null，表示不限制）。
  */
@@ -375,12 +436,110 @@ function resolveGroupSenderAllowlist(config, chatId) {
  */
 async function applyGroupMentionPolicy(runtime, normalized) {
   const config = runtime.config || {};
+  const inTeamGroup = teamGroup.isTeamGroup(config, normalized.chatId);
+  const isBotSender = normalized.senderType === "app" || normalized.senderType === "bot";
+
+  if (inTeamGroup) {
+    const botOpenIdForLog = await groupService.resolveBotOpenId(runtime, config.botOpenId || "");
+    const isSelf = Boolean(botOpenIdForLog && normalized.senderId === botOpenIdForLog);
+    const mentionedSelf = Boolean(botOpenIdForLog && groupService.isBotMentioned(normalized.mentions, botOpenIdForLog));
+    console.log(
+      `[codex-im] team-group seen chat=${normalized.chatId} senderType=${normalized.senderType || "user"} `
+      + `openId=${normalized.senderId || "-"} userId=${normalized.senderUserId || "-"} `
+      + `mentioned=${mentionedSelf} self=${isSelf}`
+    );
+    if (isSelf) {
+      return null;
+    }
+    const rawForLog = String(normalized.text || "").trim();
+    if (isBotSender) {
+      if (!config.teamGroupBotRelay) {
+        return null;
+      }
+      const botAllowlist = resolveTeamBotAllowlist(config);
+      if (botAllowlist.length === 0) {
+        console.log(
+          `[codex-im] team-group bot relay ignored (bot allowlist is empty): `
+          + `chat=${normalized.chatId} sender=${String(normalized.senderId || "").slice(0, 12)}`
+        );
+        return null;
+      }
+      const senderId = String(normalized.senderId || "").trim();
+      if (!senderId || !botAllowlist.includes(senderId)) {
+        console.log(
+          `[codex-im] team-group bot relay ignored (bot not in allowlist): `
+          + `chat=${normalized.chatId} sender=${senderId.slice(0, 12)}`
+        );
+        return null;
+      }
+      if (!mentionedSelf) {
+        return null;
+      }
+      const maxHops = Number(config.teamGroupBotMaxHops) || 3;
+      const hop = teamGroup.getCurrentBotHop(config, normalized.chatId) + 1;
+      if (hop > maxHops) {
+        console.warn(`[codex-im] team-group bot relay stopped at maxHops=${maxHops} chat=${normalized.chatId}`);
+        return null;
+      }
+      const stripped = groupService.stripBotMention(rawForLog, normalized.mentions, botOpenIdForLog);
+      if (!stripped) {
+        return null;
+      }
+      if (!/^\/[a-z]/i.test(stripped)) {
+        teamGroup.recordTeamMessage(config, {
+          chatId: normalized.chatId,
+          messageId: normalized.messageId,
+          senderType: "app",
+          senderId: normalized.senderId,
+          senderLabel: "peer",
+          text: rawForLog,
+          hop,
+        });
+      }
+      normalized.text = stripped;
+      normalized.mentionedBot = true;
+      normalized.isTeamGroup = true;
+      normalized.isTeamBotRelay = true;
+      normalized.command = messageNormalizers.parseCommand(stripped);
+      return normalized;
+    }
+    // 真人发送者先过群白名单，再记全局上下文（防陌生人投毒全局上下文）。
+    const teamAllowlist = resolveGroupSenderAllowlist(config, normalized.chatId);
+    if (teamAllowlist) {
+      const senderId = String(normalized.senderId || "").trim();
+      const senderUserId = String(normalized.senderUserId || "").trim();
+      const allowedOwner = (senderId && teamAllowlist.includes(senderId))
+        || (senderUserId && teamAllowlist.includes(senderUserId));
+      if (!allowedOwner) {
+        console.log(
+          `[codex-im] group message ignored (sender not in group allowlist): `
+          + `chat=${normalized.chatId} sender=${senderId.slice(0, 12)}`
+        );
+        return null;
+      }
+    }
+    if (!/^\/[a-z]/i.test(rawForLog)) {
+      teamGroup.recordTeamMessage(config, {
+        chatId: normalized.chatId,
+        messageId: normalized.messageId,
+        senderType: "user",
+        senderId: normalized.senderId,
+        senderLabel: "owner",
+        text: rawForLog,
+        hop: 0,
+      });
+    }
+    normalized.isTeamGroup = true;
+  }
 
   // 群发送者白名单：配置了白名单的群聊，只处理名单内发送者的消息（含命令）。
   const senderAllowlist = resolveGroupSenderAllowlist(config, normalized.chatId);
   if (senderAllowlist) {
     const senderId = String(normalized.senderId || "").trim();
-    if (!senderId || !senderAllowlist.includes(senderId)) {
+    const senderUserId = String(normalized.senderUserId || "").trim();
+    const allowed = (senderId && senderAllowlist.includes(senderId))
+      || (senderUserId && senderAllowlist.includes(senderUserId));
+    if (!allowed) {
       console.log(
         `[codex-im] group message ignored (sender not in group allowlist): `
         + `chat=${normalized.chatId} sender=${senderId.slice(0, 12)}`
@@ -402,7 +561,10 @@ async function applyGroupMentionPolicy(runtime, normalized) {
   }
 
   // 非免@白名单 = 外部群（需 @ 才回）：标记为外部群，后续强制只读沙箱 + 硬守卫。
-  normalized.isExternalGroup = true;
+  // 自家协作群（inTeamGroup）保留 @ 过滤防刷屏，但不降级为外部陌生群。
+  if (!inTeamGroup) {
+    normalized.isExternalGroup = true;
+  }
 
   const rawText = String(normalized.text || "");
   const isCommand = /^\/[a-z]/i.test(rawText.trim());
@@ -419,7 +581,15 @@ async function applyGroupMentionPolicy(runtime, normalized) {
     return null;
   }
 
-  const mentioned = groupService.isBotMentioned(normalized.mentions, botOpenId);
+  const mentionedAllInTeam = Boolean(
+    inTeamGroup
+    && !isBotSender
+    && (
+      rawText.includes("@_all")
+      || (Array.isArray(normalized.mentions) && normalized.mentions.some((m) => m?.key === "@_all"))
+    )
+  );
+  const mentioned = groupService.isBotMentioned(normalized.mentions, botOpenId) || mentionedAllInTeam;
   if (!mentioned) {
     console.log(
       `[codex-im] group message ignored (bot not mentioned): chat=${normalized.chatId} text=${rawText.slice(0, 80)}`
@@ -427,7 +597,10 @@ async function applyGroupMentionPolicy(runtime, normalized) {
     return null;
   }
 
-  const stripped = groupService.stripBotMention(rawText, normalized.mentions, botOpenId);
+  let stripped = groupService.stripBotMention(rawText, normalized.mentions, botOpenId);
+  if (mentionedAllInTeam) {
+    stripped = stripped.split("@_all").join(" ").replace(/\s+/g, " ").trim();
+  }
   if (!stripped) {
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -512,7 +685,11 @@ async function enqueueThreadFollowUp(runtime, message) {
   const queue = queues.get(threadId) || [];
   queue.push(message);
   queues.set(threadId, queue);
+  runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
   drainThreadFollowUps(runtime, threadId);
+  if (normalized?.chatType === "group" && normalized?.isExternalGroup && runtime.config?.externalGroupPlainText !== false) {
+    return;
+  }
   await runtime.sendInfoCardMessage({
     chatId: normalized.chatId,
     replyToMessageId: normalized.messageId,
@@ -552,7 +729,7 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
     await runtime.codex.steerTurn({
       threadId,
       expectedTurnId,
-      text: withDeliveryHint(runtime, normalized, buildGroupSteerText(normalized)),
+      text: withDeliveryHint(runtime, normalized, buildGroupSteerText(normalized, runtime.config)),
       attachments: normalized.attachments || [],
       clientUserMessageId: normalized.messageId,
     });
@@ -611,12 +788,15 @@ function formatActiveTurnElapsed(startedAt) {
  * steer 续话时也要带上群聊身份前缀 + 硬性安全守卫，
  * 否则运行中收到群消息会绕过 buildMessageWithBridgeCapabilities 的防护。
  */
-function buildGroupSteerText(normalized) {
+function buildGroupSteerText(normalized, config = null) {
   if (normalized?.chatType !== "group") {
     return String(normalized?.text || "");
   }
+  const teamPrefix = config && teamGroup.isTeamGroup(config, normalized.chatId)
+    ? teamGroup.buildTeamContextPrefix(config, normalized.chatId, normalized.messageId)
+    : "";
   if (normalized?.isGroupAdmin === true) {
-    return String(normalized?.text || "");
+    return `${teamPrefix}${String(normalized?.text || "")}`;
   }
   const senderName = String(normalized?.senderName || "").trim();
   const senderId = String(normalized?.senderId || "").trim();

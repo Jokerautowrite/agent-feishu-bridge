@@ -5,6 +5,7 @@
 // native session id, which is retained and passed to `--resume` on later turns.
 const { spawn } = require("child_process");
 const { randomUUID } = require("crypto");
+const { StringDecoder } = require("string_decoder");
 
 const DEFAULT_COMMAND = "gemini";
 const DEFAULT_FIRST_EVENT_TIMEOUT_MS = 45000;
@@ -13,6 +14,7 @@ const DEFAULT_TURN_TIMEOUT_MS = 15 * 60 * 1000;
 class GeminiRpcClient {
   constructor(options = {}) {
     this.env = options.env || process.env;
+    this.cliName = "Gemini";
     this.command = normalizeCommand(
       options.command
       || options.geminiCommand
@@ -44,7 +46,7 @@ class GeminiRpcClient {
     });
     const version = firstNonEmptyLine(result.stdout) || firstNonEmptyLine(result.stderr);
     if (result.error || result.code !== 0 || !version) {
-      throw new Error(`Gemini CLI is unavailable: ${summarizeProcessFailure(result)}`);
+      throw new Error(`${this.cliName} CLI is unavailable: ${summarizeProcessFailure(result)}`);
     }
     return { available: true, command: this.command, version };
   }
@@ -134,6 +136,8 @@ class GeminiRpcClient {
     return { data, models: data, result: { data } };
   }
 
+  buildArgs(params) { return buildGeminiArgs(params); }
+
   async sendUserMessage({
     threadId,
     text,
@@ -144,7 +148,7 @@ class GeminiRpcClient {
   } = {}) {
     let id = normalizeString(threadId);
     if (!id) ({ threadId: id } = await this.startThread({ cwd: workspaceRoot }));
-    if (this.running.has(id)) throw new Error("A Gemini turn is already running for this thread");
+    if (this.running.has(id)) throw new Error(`A ${this.cliName} turn is already running for this thread`);
 
     const state = this.threads.get(id) || {
       cwd: normalizeString(workspaceRoot) || this.defaultCwd,
@@ -156,14 +160,15 @@ class GeminiRpcClient {
     if (!prompt) throw new Error("turn/start requires non-empty text or attachments");
 
     const turnId = randomUUID();
-    const args = buildGeminiArgs({
+    const cwd = normalizeString(workspaceRoot) || state.cwd || this.defaultCwd;
+    const args = this.buildArgs({
       prefix: this.commandArgs,
       prompt,
       model: normalizeModel(model) || this.model,
       sessionId: state.sessionId,
       accessMode,
+      workspaceRoot: cwd,
     });
-    const cwd = normalizeString(workspaceRoot) || state.cwd || this.defaultCwd;
     const spec = buildSpawnSpec(this.command, args, this.platform);
     let child;
     try {
@@ -174,7 +179,7 @@ class GeminiRpcClient {
         shell: false,
       });
     } catch (error) {
-      throw new Error(`Unable to start Gemini CLI: ${formatError(error)}`);
+      throw new Error(`Unable to start ${this.cliName} CLI: ${formatError(error)}`);
     }
 
     const run = createRun({ child, threadId: id, turnId, state });
@@ -187,26 +192,30 @@ class GeminiRpcClient {
   attachTurn(run) {
     const fail = (message) => this.failRun(run, message);
     run.firstTimer = setTimeout(
-      () => fail(`Gemini produced no output within ${Math.round(this.firstEventTimeoutMs / 1000)} seconds`),
+      () => fail(`${this.cliName} produced no output within ${Math.round(this.firstEventTimeoutMs / 1000)} seconds`),
       this.firstEventTimeoutMs
     );
     run.turnTimer = setTimeout(
-      () => fail(`Gemini turn exceeded ${Math.round(this.turnTimeoutMs / 60000)} minutes`),
+      () => fail(`${this.cliName} turn exceeded ${Math.round(this.turnTimeoutMs / 60000)} minutes`),
       this.turnTimeoutMs
     );
+    run.stdoutDecoder = new StringDecoder("utf8");
+    run.stderrDecoder = new StringDecoder("utf8");
     run.child.stdout?.on("data", (chunk) => this.handleStdout(run, chunk));
     run.child.stderr?.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
+      const text = typeof chunk === "string" ? chunk : run.stderrDecoder.write(chunk);
       run.stderr += text;
       this.emitStderr({ threadId: run.threadId, turnId: run.turnId, text });
     });
-    run.child.once("error", (error) => fail(`Unable to start Gemini CLI: ${formatError(error)}`));
+    run.child.once("error", (error) => fail(`Unable to start ${this.cliName} CLI: ${formatError(error)}`));
     run.child.once("close", (code, signal) => this.finishRun(run, code, signal));
   }
 
   handleStdout(run, chunk) {
     clearFirstTimer(run);
-    run.buffer += chunk.toString("utf8");
+    run.buffer += typeof chunk === "string"
+      ? chunk
+      : (run.stdoutDecoder ? run.stdoutDecoder.write(chunk) : chunk.toString("utf8"));
     let newline;
     while ((newline = run.buffer.indexOf("\n")) >= 0) {
       const line = run.buffer.slice(0, newline).trim();
@@ -268,13 +277,17 @@ class GeminiRpcClient {
       }
       const usage = normalizeUsage(event.stats || event.usage);
       if (usage) {
-        this.emit("thread/tokenUsage/updated", { threadId: run.threadId, tokenUsage: usage });
+        this.emit("thread/tokenUsage/updated", { threadId: run.threadId, turnId: run.turnId, tokenUsage: usage });
       }
     }
   }
 
   finishRun(run, code, signal) {
     if (run.settled) return;
+    const stdoutTail = run.stdoutDecoder ? run.stdoutDecoder.end() : "";
+    if (stdoutTail) run.buffer += stdoutTail;
+    const stderrTail = run.stderrDecoder ? run.stderrDecoder.end() : "";
+    if (stderrTail) run.stderr += stderrTail;
     if (run.buffer.trim()) this.handleStdout(run, "\n");
     clearRunTimers(run);
     run.settled = true;
@@ -316,10 +329,13 @@ class GeminiRpcClient {
     });
   }
 
-  async interrupt(threadId) {
+  async interrupt(threadId, expectedTurnId = "") {
     const id = normalizeString(threadId);
     const run = this.running.get(id);
     if (!run) return { interrupted: false };
+    if (expectedTurnId && run.turnId && run.turnId !== expectedTurnId) {
+      return { interrupted: false };
+    }
     run.cancelled = true;
     run.settled = true;
     clearRunTimers(run);
@@ -340,10 +356,11 @@ class GeminiRpcClient {
         text: extractText(params.input),
         attachments: params.attachments,
         model: params.model,
+        effort: params.effort,
         accessMode: params.accessMode,
         workspaceRoot: params.workspaceRoot,
       });
-      case "turn/interrupt": return this.interrupt(params.threadId);
+      case "turn/interrupt": return this.interrupt(params.threadId, params.turnId);
       default: return {};
     }
   }
@@ -357,11 +374,16 @@ class GeminiRpcClient {
   rejectAllPending() { this.killAll(); }
 }
 
+function isReadOnlyAccessMode(value) {
+  const normalized = normalizeString(value).toLowerCase();
+  return normalized === "group-readonly" || normalized === "bot-relay";
+}
+
 function buildGeminiArgs({ prefix = [], prompt, model = "", sessionId = "", accessMode = "" }) {
   const args = [...prefix, "--prompt", prompt, "--output-format", "stream-json"];
   if (model && model !== "default") args.push("--model", model);
   const normalizedAccessMode = normalizeString(accessMode).toLowerCase();
-  if (normalizedAccessMode === "group-readonly") {
+  if (isReadOnlyAccessMode(normalizedAccessMode)) {
     args.push("--approval-mode", "plan");
   } else if (normalizedAccessMode === "full-access") {
     args.push("--approval-mode", "yolo");
@@ -422,8 +444,19 @@ function normalizeUsage(input) {
   const totals = input.totals && typeof input.totals === "object" ? input.totals : input;
   const inputTokens = numberOrZero(totals.inputTokens ?? totals.input_tokens ?? totals.prompt_tokens);
   const outputTokens = numberOrZero(totals.outputTokens ?? totals.output_tokens ?? totals.completion_tokens);
+  const cachedInputTokens = numberOrZero(totals.cachedInputTokens ?? totals.cache_read_tokens ?? totals.cached);
   const totalTokens = numberOrZero(totals.totalTokens ?? totals.total_tokens) || inputTokens + outputTokens;
-  return inputTokens || outputTokens || totalTokens ? { inputTokens, outputTokens, totalTokens } : null;
+  if (!inputTokens && !outputTokens && !totalTokens) return null;
+  const liveTotal = Math.max(totalTokens, inputTokens + cachedInputTokens + outputTokens);
+  const out = {
+    inputTokens, outputTokens, totalTokens,
+    last: { inputTokens, outputTokens, totalTokens: liveTotal },
+    modelContextWindow: 1048576,
+  };
+  if (totals.cachedInputTokens !== undefined || totals.cache_read_tokens !== undefined || totals.cached !== undefined) {
+    out.turnCache = { inputTokens: inputTokens + cachedInputTokens, cachedInputTokens };
+  }
+  return out;
 }
 
 function createRun({ child, threadId, turnId, state }) {

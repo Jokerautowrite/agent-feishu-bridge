@@ -17,7 +17,7 @@ async function prepareMp4(fileBuffer) {
     const { streams, format } = JSON.parse(info.stdout.toString());
     const duration = Math.max(1, Math.round(Number(format?.duration) * 1000)) || null;
     const track = streams.findIndex(s => s.codec_type === "video" && !s.disposition?.attached_pic);
-    if (track === -1 && streams.some(s => s.codec_type === "audio")) return { msgType: "audio", duration };
+    if (track === -1 && streams.some(s => s.codec_type === "audio")) return { msgType: "audio", fileType: "opus", duration };
     if (track < 0) return { msgType: "file", fileType: "stream" };
     const { stdout } = await run("ffmpeg", ["-nostdin", ...flags, "-threads", "1", "-i", input, "-map", "0:" + track,
       "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"], options);

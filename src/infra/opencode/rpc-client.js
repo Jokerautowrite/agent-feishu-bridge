@@ -31,14 +31,31 @@ const { randomUUID } = require("crypto");
 const os = require("os");
 const { splitCacheUsage } = require("../../shared/cache-usage");
 
+function positiveIntOrDefault(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 const DEFAULT_SERVER_URL = process.env.OPENCODE_SERVER_URL || "http://127.0.0.1:4096";
 const DEFAULT_AGENT = process.env.OPENCODE_AGENT || "build";
 // 首个事件的等待上限：超过就认定后端没起来，主动失败而不是让人干等
 const FIRST_EVENT_TIMEOUT_MS = Number(process.env.OPENCODE_BRIDGE_FIRST_EVENT_MS || 600000);
 // 单轮总时长上限
 const TURN_TIMEOUT_MS = Number(process.env.OPENCODE_BRIDGE_TURN_MS || 172800000);
+// SDK SSE 最大重试次数：避免无限退避导致外层重连与 grace fail 永远失效
+const SSE_MAX_RETRY_ATTEMPTS = positiveIntOrDefault(process.env.OPENCODE_BRIDGE_SSE_MAX_RETRIES, 3);
+// 等待首条 SSE 事件就绪的上限，不超过首事件超时
+const SSE_READY_TIMEOUT_MS = Math.min(
+  positiveIntOrDefault(process.env.OPENCODE_BRIDGE_SSE_READY_TIMEOUT_MS, 15000),
+  Math.max(1, FIRST_EVENT_TIMEOUT_MS)
+);
 const MAX_TEXT_BUFFER = 102_400;
 const SUPPORTED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+function isReadOnlyAccessMode(accessMode) {
+  const normalized = String(accessMode || "").trim().toLowerCase();
+  return normalized === "group-readonly" || normalized === "bot-relay";
+}
 
 
 function buildAuthHeaders(extra = {}) {
@@ -218,6 +235,8 @@ class OpencodeRpcClient {
     this.connected = false;
     this.sseLoopStarted = false;
     this.serveRoot = "";           // opencode serve 启动目录（connect 时探测）
+    this.sseMaxRetryAttempts = positiveIntOrDefault(opts.sseMaxRetryAttempts, SSE_MAX_RETRY_ATTEMPTS);
+    this.sseReadyTimeoutMs = positiveIntOrDefault(opts.sseReadyTimeoutMs, SSE_READY_TIMEOUT_MS);
     this.sseReadyResolve = null;
     this.sseReady = new Promise((resolve) => { this.sseReadyResolve = resolve; });
     this.configCache = null;          // opencode /config 缓存
@@ -286,31 +305,51 @@ class OpencodeRpcClient {
       return null;
     }
     const controller = new AbortController();
-    const sub = { controller, ready: null, stop: false };
-    const readyResolve = opts.waitReady
+    let resolveSubReady = null;
+    const readyPromise = opts.waitReady
       ? null
-      : new Promise((resolve) => { sub.ready = resolve; });
+      : new Promise((resolve) => { resolveSubReady = resolve; });
+    const sub = { controller, ready: readyPromise, stop: false };
     this.sseSubs.set(key, sub);
+
+    const resolveWaiters = () => {
+      if (resolveSubReady) {
+        const r = resolveSubReady;
+        resolveSubReady = null;
+        r();
+      }
+      if (opts.waitReadyResolve) {
+        const r = opts.waitReadyResolve;
+        opts.waitReadyResolve = null;
+        r();
+      }
+    };
 
     // 异步建立连接并迭代
     (async () => {
       try {
         const client = sdk.createOpencodeClient({ baseUrl: this.serverUrl, headers: buildAuthHeaders() });
         const params = key ? { directory: key } : undefined;
-        const events = await client.event.subscribe(params);
-        this.log(`opencode SSE stream connected (directory=${key || "<root>"})`);
-        if (sub.ready) {
-          const r = sub.ready;
-          sub.ready = null;
-          r();
-        }
-        if (opts.waitReadyResolve) opts.waitReadyResolve();
+        // 显式限制 SDK 内部重试次数，避免 while(true) 无限退避屏蔽外层重连与 grace fail
+        const events = await client.event.subscribe(params, {
+          signal: controller.signal,
+          sseMaxRetryAttempts: this.sseMaxRetryAttempts,
+          sseSleepFn: (ms) => this._sseSleep(ms, controller.signal),
+        });
+        let streamActive = false;
         for await (const ev of events.stream) {
           if (sub.stop || this.sseStopped) break;
-          if (this.sseReadyResolve) {
-            const r = this.sseReadyResolve;
-            this.sseReadyResolve = null;
-            r();
+          // 只有收到真实 SSE 事件后才确认流活跃并清除宽限期失败定时器
+          if (!streamActive) {
+            streamActive = true;
+            this.clearGraceFail(key);
+            this.log(`opencode SSE stream connected (directory=${key || "<root>"})`);
+            resolveWaiters();
+            if (this.sseReadyResolve) {
+              const r = this.sseReadyResolve;
+              this.sseReadyResolve = null;
+              r();
+            }
           }
           this.handleSseEvent(ev);
         }
@@ -320,42 +359,65 @@ class OpencodeRpcClient {
         // 恢复才 fail，避免"一断就全部失败"的糟糕体验。
         if (!sub.stop && !this.sseStopped) {
           this.scheduleResubscribe(key);
-          const graceMs = Number(process.env.OPENCODE_BRIDGE_SSE_GRACE_MS || 20000);
-          this.log(`opencode SSE stream ended (dir=${key || "<root>"}); waiting ${Math.round(graceMs/1000)}s grace before failing pending turns`);
-          setTimeout(() => {
-            if (!sub.stop && !this.sseStopped) {
-              this.failAllRunning("opencode SSE 连接中断且未在宽限期内恢复，请重试（连接非正常结束）。", key);
-            }
-          }, graceMs);
+          this.scheduleGraceFail(key, "opencode SSE 连接中断且未在宽限期内恢复，请重试（连接非正常结束）。");
         }
         this.log(`opencode SSE stream ended (directory=${key || "<root>"})`);
-        // 正常结束时同样自愈：删除旧订阅后 3s 重连，保证后续消息能重新收到 idle 事件。
-        if (!sub.stop && !this.sseStopped) {
-          await new Promise((r) => setTimeout(r, 3000));
-          if (!sub.stop && !this.sseStopped) {
-            this.sseSubs.delete(key);
-            this.subscribeDirectory(key).catch((err) => {
-              this.log("opencode SSE re-subscribe failed (" + (key || "<root>") + "): " + err.message);
-            });
-          }
-        }
       } catch (err) {
         if (!sub.stop && !this.sseStopped) {
           this.log(`opencode SSE subscribe error (${key || "<root>"}): ${err.message}; resubscribing`);
           this.scheduleResubscribe(key);
-          const graceMs = Number(process.env.OPENCODE_BRIDGE_SSE_GRACE_MS || 20000);
-          setTimeout(() => {
-            if (!sub.stop && !this.sseStopped) {
-              this.failAllRunning(`opencode SSE 订阅出错且未在宽限期内恢复（${err.message}），请重试。`, key);
-            }
-          }, graceMs);
+          this.scheduleGraceFail(key, `opencode SSE 订阅出错且未在宽限期内恢复（${err.message}），请重试。`);
         }
       } finally {
-        this.sseSubs.delete(key);
+        resolveWaiters();
+        if (this.sseSubs.get(key) === sub) {
+          this.sseSubs.delete(key);
+        }
       }
     })();
 
     return sub;
+  }
+
+  _sseSleep(ms, signal) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve();
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer.unref?.();
+    });
+  }
+
+  scheduleGraceFail(directory, reason) {
+    const key = String(directory || "");
+    if (!this._graceTimers) this._graceTimers = new Map();
+    if (this._graceTimers.has(key)) return;
+    const graceMs = Number(process.env.OPENCODE_BRIDGE_SSE_GRACE_MS || 20000);
+    this.log(`opencode SSE stream paused (dir=${key || "<root>"}); waiting ${Math.round(graceMs / 1000)}s grace`);
+    const timer = setTimeout(() => {
+      this._graceTimers.delete(key);
+      if (!this.sseStopped) {
+        this.failAllRunning(reason, key);
+      }
+    }, graceMs);
+    timer.unref?.();
+    this._graceTimers.set(key, timer);
+  }
+
+  clearGraceFail(directory) {
+    const key = String(directory || "");
+    const timer = this._graceTimers?.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this._graceTimers.delete(key);
+    }
   }
 
   // 防抖重连：同一目录的多路断线事件只触发一路重连，避免并发订阅爆炸
@@ -363,14 +425,15 @@ class OpencodeRpcClient {
     const key = String(directory || "");
     if (this._resubTimers && this._resubTimers.has(key)) return;
     if (!this._resubTimers) this._resubTimers = new Map();
-    this._resubTimers.set(key, setTimeout(() => {
+    const timer = setTimeout(() => {
       this._resubTimers.delete(key);
       if (this.sseStopped) return;
-      this.sseSubs.delete(key);
       this.subscribeDirectory(key).catch((err) => {
         this.log("opencode SSE re-subscribe failed (" + (key || "<root>") + "): " + err.message);
       });
-    }, 3000));
+    }, 3000);
+    timer.unref?.();
+    this._resubTimers.set(key, timer);
   }
 
   async ping() {
@@ -707,6 +770,7 @@ class OpencodeRpcClient {
     attachments = [],
     model = null,
     effort = null,
+    accessMode = null,
     workspaceRoot = "",
   }) {
     const modelSelection = await this.resolveModelSelection(model);
@@ -766,14 +830,23 @@ class OpencodeRpcClient {
     const dir = this.sessionDirs.get(sessionId) || "";
     const dirSub = this.sseSubs.get(dir);
     if (dirSub && dirSub.ready) {
+      let dirReadyTimer = null;
       try {
         await Promise.race([
-          dirSub.ready,
-          new Promise((_, rej) => setTimeout(() => rej(new Error(`SSE 订阅目录就绪超时 (${dir || "<root>"})`)), 8000)),
+          Promise.resolve(dirSub.ready),
+          new Promise((_, rej) => {
+            dirReadyTimer = setTimeout(() => rej(new Error(`SSE 订阅目录就绪超时 (${dir || "<root>"})`)), 8000);
+            dirReadyTimer.unref?.();
+          }),
         ]);
       } catch (e) {
         this.log(`wait dir subscribe ready: ${e.message}`);
+      } finally {
+        if (dirReadyTimer) clearTimeout(dirReadyTimer);
       }
+    }
+    if (run.settled || run.cancelling || this.running.get(key) !== run) {
+      return { threadId: tid, turnId };
     }
 
     // 首事件超时：后端没动静就主动失败，不让人干等
@@ -796,13 +869,41 @@ class OpencodeRpcClient {
       TURN_TIMEOUT_MS
     );
 
-    // 确保 SSE 订阅已建立再发消息，避免错过首轮 idle 事件
-    await this.sseReady.catch(() => {});
+    // 确保 SSE 订阅已建立再发消息，避免错过首轮 idle 事件；
+    // 增加有限超时保护，并在等待后立即确认回合未被超时/取消，杜绝发出幽灵 POST。
+    if (this.sseReady) {
+      let sseReadyTimer = null;
+      try {
+        await Promise.race([
+          Promise.resolve(this.sseReady).catch(() => {}),
+          new Promise((resolve) => {
+            sseReadyTimer = setTimeout(resolve, this.sseReadyTimeoutMs);
+            sseReadyTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (sseReadyTimer) clearTimeout(sseReadyTimer);
+      }
+    }
+    if (run.settled || run.cancelling || this.running.get(key) !== run) {
+      return { threadId: tid, turnId };
+    }
 
     // 发起请求（异步，事件从 SSE 流回来）。POST 失败自动重试（postWithRetry），
     // 重试仍失败且 SSE 已开始流 → 消息其实已送达，不致命；否则 fail。
     const body = { parts };
     if (modelSelection) body.model = modelSelection;
+    if (isReadOnlyAccessMode(accessMode)) {
+      body.agent = "plan";
+      body.tools = {
+        bash: false,
+        edit: false,
+        write: false,
+        patch: false,
+        multiedit: false,
+        webfetch: false,
+      };
+    }
     const requestedEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
     if (requestedEffort && SUPPORTED_EFFORTS.has(requestedEffort) && modelSelection) {
       const declared = this.modelVariants?.get(modelSelection.providerID)?.get(modelSelection.modelID);
@@ -1141,9 +1242,11 @@ class OpencodeRpcClient {
     let failed = 0;
     for (const [sid, run] of this.running.entries()) {
       if (!run || run.settled) continue;
+      if (directory && (this.sessionDirs.get(sid) || "") !== directory) continue;
       run.settled = true;
       if (run.firstTimer) clearTimeout(run.firstTimer);
       if (run.turnTimer) clearTimeout(run.turnTimer);
+      clearTimeout(run.idleTimer);
       this.running.delete(sid);
       this.emit("turn/failed", { threadId: sid, turnId: run.turnId, error: { message: reasonMsg } });
       failed++;
@@ -1176,7 +1279,7 @@ class OpencodeRpcClient {
         attachments: params?.attachments || [],
         clientUserMessageId: params?.clientUserMessageId || "",
       });
-      case "turn/interrupt": return this.interrupt(params?.threadId);
+      case "turn/interrupt": return this.interrupt(params?.threadId, params?.turnId);
       default:
         this.log(`unhandled method ${method}`);
         return {};
@@ -1231,10 +1334,13 @@ class OpencodeRpcClient {
     return { threadId: normalized, turnId: run.turnId };
   }
 
-  async interrupt(threadId) {
+  async interrupt(threadId, expectedTurnId = "") {
     const normalized = String(threadId || "").trim();
     if (!normalized) return {};
     const run = this.running.get(normalized);
+    if (expectedTurnId && run?.turnId && run.turnId !== expectedTurnId) {
+      return {};
+    }
     if (run) {
       run.cancelling = true;
       clearTimeout(run.idleTimer);
@@ -1263,6 +1369,10 @@ class OpencodeRpcClient {
   // 验证过的路径。SDK 是 ESM，桥是 CJS，所以用动态 import()。
   stopSseLoop() {
     this.sseStopped = true;
+    for (const timer of this._graceTimers?.values?.() || []) clearTimeout(timer);
+    this._graceTimers?.clear?.();
+    for (const timer of this._resubTimers?.values?.() || []) clearTimeout(timer);
+    this._resubTimers?.clear?.();
     // 停止所有目录的 SSE 订阅
     for (const [dir, sub] of this.sseSubs.entries()) {
       sub.stop = true;
@@ -1272,7 +1382,15 @@ class OpencodeRpcClient {
     this.sseSubs.clear();
   }
 
-  killAll() { this.stopSseLoop(); this.running.clear(); }
+  killAll() {
+    this.stopSseLoop();
+    for (const run of this.running.values()) {
+      clearTimeout(run.firstTimer);
+      clearTimeout(run.turnTimer);
+      clearTimeout(run.idleTimer);
+    }
+    this.running.clear();
+  }
   rejectAllPending() { this.killAll(); }
   getRequestTimeoutMs() { return 300000; }
   handleIncoming() {}

@@ -46,7 +46,7 @@ Out of scope:
 
 ## Architecture Rule
 
-`CODEX_IM_PRIVATE_TEXT_HOOK` optionally points to a trusted absolute CommonJS module outside the repo. Its async function receives `{sender, chat, message, parent, text}` only for administrator direct text after built-in commands. Return a nonempty reply string to consume the message; otherwise normal dispatch continues. No extension is loaded by default.
+`AGENT_BRIDGE_PRIVATE_TEXT_HOOK` optionally points to a trusted absolute CommonJS module outside the repo. Its async function receives `{sender, chat, message, parent, text}` only for administrator direct text after built-in commands. Return a nonempty reply string to consume the message; otherwise normal dispatch continues. No extension is loaded by default.
 
 Design every new capability as either public core or extension-facing surface:
 
@@ -68,7 +68,7 @@ If you add new source files, make sure they are included by the syntax check and
 
 ### Local development conventions
 
-- Entry point is `bin/codex-im.js`; run locally with `npm run feishu-bot`.
+- Entry point is `bin/agent-bridge.js`; run locally with `npm run feishu-bot`.
 - Layout: `src/app/` for bot/Feishu runtime and dispatch, `src/infra/` for
   per-backend RPC clients (codex / claude / opencode / chuang) and storage,
   `scripts/` for release checks and test harnesses.

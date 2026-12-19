@@ -3,6 +3,13 @@ function privateTasks(runtime, chatId, chatType = runtime.resolveChatType?.(chat
   return (runtime.backend === "codex" || runtime.backend === "opencode") && chatType === "p2p";
 }
 
+// Layout only: these backends keep their own task handling, approvals and attachments.
+function compactPrivateCard(runtime, entry) {
+  return ["claude", "codex", "opencode", "chuang", "chuang-os", "antigravity", "gemini"].includes(runtime.backend)
+    ? runtime.resolveChatType?.(entry.chatId) === "p2p"
+    : privateTasks(runtime, entry.chatId);
+}
+
 function trackProgress(runtime, key, update) {
   if (!key || !update) return false;
   const runs = runtime.taskProgressByRunKey ||= new Map();
@@ -18,7 +25,7 @@ function trackProgress(runtime, key, update) {
 }
 
 function progressView(runtime, key, entry) {
-  if (!privateTasks(runtime, entry.chatId)) return undefined;
+  if (!compactPrivateCard(runtime, entry)) return undefined;
   const { plan = [], recent = [] } = runtime.taskProgressByRunKey?.get(key) || {};
   const live = entry.state === "streaming";
   const waiting = live && runtime.interactions?.hasWaiting(entry.threadId, entry.turnId);
@@ -41,4 +48,4 @@ function progressView(runtime, key, entry) {
   return { title, content: lines.join("\n"), expanded: live && !waiting && !plan.length };
 }
 
-module.exports = { privateTasks, trackProgress, progressView };
+module.exports = { privateTasks, compactPrivateCard, trackProgress, progressView };

@@ -1,7 +1,8 @@
-﻿
+
 const { formatCardKitAssistantMarkdown, sanitizeAssistantMarkdown } = require("../../shared/assistant-markdown");
 const { splitOutputForCollapsedDisplay } = require("../../shared/output-collapse");
 const { normalizeText, resolveEffectiveModelForEffort } = require("../../shared/model-catalog");
+const { buildConfirmDialog } = require("./card-polish");
 
 // UI card builders extracted from feishu-bot runtime
 function buildApprovalCard(approval, backend = "") {
@@ -15,7 +16,8 @@ function buildApprovalCard(approval, backend = "") {
     schema: "2.0",
     config: {
       wide_screen_mode: true,
-      enable_forward: true,
+      width_mode: "fill",
+      enable_forward: false,
       update_multi: true,
     },
     body: {
@@ -68,6 +70,10 @@ function buildApprovalCard(approval, backend = "") {
                 {
                   tag: "button",
                   text: { tag: "plain_text", content: "自动允许" },
+                  confirm: buildConfirmDialog({
+                    title: "确认开启自动允许？",
+                    text: "开启后，当前项目下相同类型的命令将自动放行，重启后仍保留。确定继续吗？",
+                  }),
                   value: {
                     kind: "approval",
                     decision: "approve",
@@ -422,10 +428,8 @@ function resolveAgentMeta(backend) {
     claude: { name: "Claude", icon: "🧠" },
     chuang: { name: "Chuang", icon: "🛰️" },
     "chuang-os": { name: "Chuang OS", icon: "🚀" },
-    openclaw: { name: "OpenClaw", icon: "🦞" },
-    hermes: { name: "Hermes Agent", icon: "🪽" },
-    grok: { name: "Grok", icon: "✕" },
     gemini: { name: "Gemini CLI", icon: "✦" },
+    antigravity: { name: "Antigravity CLI", icon: "🚀" },
   };
   return known[normalized] || { name: normalized || "未知", icon: "❓", unknown: true };
 }
@@ -433,7 +437,7 @@ function resolveAgentMeta(backend) {
 function buildAgentLine(backend) {
   const meta = resolveAgentMeta(backend);
   if (meta.unknown) {
-    return `**${meta.icon} 当前智能体**：未识别（标识：${escapeCardMarkdown(meta.name)}）\n仅支持 codex / opencode / claude / chuang / chuang-os / openclaw / hermes / grok / gemini`;
+    return `**${meta.icon} 当前智能体**：未识别（标识：${escapeCardMarkdown(meta.name)}）\n仅支持 codex / opencode / claude / chuang / chuang-os / gemini / antigravity`;
   }
   return `**${meta.icon} 当前智能体**：${meta.name} 桥`;
 }

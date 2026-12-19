@@ -8,16 +8,23 @@ const {
   resolveConfiguredBackend,
 } = require("../src/infra/backend-registry");
 
-const expected = ["codex", "opencode", "claude", "chuang", "chuang-os", "openclaw", "hermes", "grok", "gemini"];
+const expected = ["codex", "opencode", "claude", "chuang", "chuang-os", "gemini", "antigravity"];
 assert.deepStrictEqual(listSupportedBackends(), expected);
 for (const backend of expected) {
   assert.strictEqual(typeof loadBackendClient(backend), "function", `${backend} must expose a client`);
 }
 assert.strictEqual(resolveConfiguredBackend({}), "codex");
-assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "GROK" }), "grok");
+assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "OPENCODE" }), "opencode");
 assert.strictEqual(resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "GEMINI" }), "gemini");
 assert.strictEqual(resolveConfiguredBackend({ CLAUDE_BRIDGE_BACKEND: "true" }), "claude");
 assert.throws(() => resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: "unknown" }), /Unsupported agent backend/);
+for (const removed of ["openclaw", "hermes", "grok"]) {
+  assert.throws(
+    () => resolveConfiguredBackend({ AGENT_BRIDGE_BACKEND: removed }),
+    /Unsupported agent backend/,
+    `${removed} must no longer be registered`
+  );
+}
 assert.deepStrictEqual(getBackendCapabilities("codex"), {
   modelCatalogSource: "codex-app-server",
   opencodexModelFallback: true,

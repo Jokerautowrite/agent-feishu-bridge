@@ -1,5 +1,7 @@
+const crypto = require("crypto");
+const path = require("path");
 const cardFlow = require("../../domain/interaction/card-flow");
-const { progressView } = require("../../domain/interaction/task-progress");
+const { compactPrivateCard, progressView } = require("../../domain/interaction/task-progress");
 const codexMessageUtils = require("../../infra/codex/message-utils");
 const messageNormalizers = require("../message/normalizers");
 const reactionRepo = require("../../infra/feishu/reaction-repo");
@@ -20,8 +22,16 @@ const {
   mergeReplyText,
   resolveAgentMeta,
 } = require("./builders");
+const {
+  STREAMING_CONFIG,
+  buildCardKitHeader,
+  buildHeaderTags,
+} = require("./card-polish");
+const { splitMarkdownWithNativeTables } = require("./markdown-table");
 
 const CARDKIT_STREAMING_ELEMENT_ID = "streaming_content";
+const CARDKIT_REASONING_ELEMENT_ID = "reasoning_md";
+const EXPORT_CACHE_MAX_ENTRIES = 64;
 const CARDKIT_STREAMING_MAX_AGE_MS = 7.5 * 60 * 1000;
 const CARDKIT_BODY_MAX_BYTES = 16 * 1024;
 const CARD_ACTION_DEDUPE_WINDOW_MS = 2000;
@@ -83,11 +93,6 @@ function processPanelBudget(answer) {
   return Buffer.byteLength(answer) > 8 * 1024 ? 6 * 1024 : 14 * 1024;
 }
 
-function compactPrivateCard(runtime, entry) {
-  return (runtime.backend === "opencode" || runtime.backend === "codex")
-    && runtime.resolveChatType?.(entry.chatId) === "p2p";
-}
-
 function utf8Tail(text, budget) {
   const bytes = Buffer.from(text);
   let start = Math.max(0, bytes.length - budget);
@@ -97,65 +102,185 @@ function utf8Tail(text, budget) {
 
 // The live panel is a sliding window. Keep the underlying trace for the
 // collapsed final panel; only answer text may generate more messages.
-function processWindow(text, streaming, budget) {
-  if (streaming) {
-    const lines = text.slice(-640).split("\n").slice(-6).join("\n").trimStart();
-    const tail = Array.from(lines).slice(-320).join("");
-    return tail === text ? text : "… " + tail;
+const STREAMING_REASONING_VISUAL_COLS = 64;
+const STREAMING_MODIFIER_RE = /\p{M}|\u200D|\uFE0E|\uFE0F/u;
+
+function charDisplayWidth(ch) {
+  if (!ch) return 0;
+  if (STREAMING_MODIFIER_RE.test(ch)) return 0;
+  const cp = ch.codePointAt(0);
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return 0;
+  if (
+    cp >= 0x1100 && (
+      cp <= 0x115f || cp === 0x2329 || cp === 0x232a
+      || (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f)
+      || (cp >= 0x3250 && cp <= 0x4dbf)
+      || (cp >= 0x4e00 && cp <= 0xa4c6)
+      || (cp >= 0xa960 && cp <= 0xa97c)
+      || (cp >= 0xac00 && cp <= 0xd7a3)
+      || (cp >= 0xf900 && cp <= 0xfaff)
+      || (cp >= 0xfe10 && cp <= 0xfe19)
+      || (cp >= 0xfe30 && cp <= 0xfe6b)
+      || (cp >= 0xff01 && cp <= 0xff60)
+      || (cp >= 0xffe0 && cp <= 0xffe6)
+      || (cp >= 0x1f300 && cp <= 0x1faff)
+      || (cp >= 0x20000 && cp <= 0x3fffd)
+    )
+  ) return 2;
+  return 1;
+}
+
+function lineDisplayCols(line) {
+  let cols = 0;
+  for (const ch of String(line || "")) cols += charDisplayWidth(ch);
+  return cols;
+}
+
+function lineVisualRows(line, visualCols = STREAMING_REASONING_VISUAL_COLS) {
+  if (!line) return 1;
+  return Math.max(1, Math.ceil(lineDisplayCols(line) / visualCols));
+}
+
+function takeTailByCols(line, maxCols) {
+  const chars = Array.from(String(line || ""));
+  let cols = 0;
+  let start = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const w = charDisplayWidth(chars[i]);
+    if (cols + w > maxCols && start < chars.length) break;
+    cols += w;
+    start = i;
   }
-  if (Buffer.byteLength(text) <= budget) return text;
-  const hint = "_（仅保留最近的过程，较早内容已省略）_\n\n";
-  return hint + utf8Tail(text, budget - Buffer.byteLength(hint));
+  while (start < chars.length && STREAMING_MODIFIER_RE.test(chars[start])) start += 1;
+  return chars.slice(start).join("");
+}
+
+function normalizeStreamingReasoningText(text) {
+  const cleaned = String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .filter((line) => !/^\s*(?:```|~~~)/.test(line))
+    .map((line) => line.replace(/^\s*#{1,6}\s+(.+?)\s*#*\s*$/, "**$1**"))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+|\n+$/g, "");
+  return cleaned;
+}
+
+function fixDanglingTopInlineMarkers(lines) {
+  if (!lines.length) return lines;
+  let top = lines[0];
+  const full = lines.join("\n");
+  if (((full.match(/\*\*/g) || []).length % 2) === 1 && top.includes("**")) {
+    top = top.replace("**", "");
+  }
+  const fullAfterBold = [top, ...lines.slice(1)].join("\n");
+  if (((fullAfterBold.match(/`/g) || []).length % 2) === 1 && top.includes("`")) {
+    top = top.replace("`", "");
+  }
+  return [top, ...lines.slice(1)];
+}
+
+function sliceFixedVisualTail(text, { maxLines = 12, visualCols = STREAMING_REASONING_VISUAL_COLS, maxChars = 1200 } = {}) {
+  const normalized = normalizeStreamingReasoningText(text);
+  if (!normalized) return "";
+  const lines = normalized.split("\n");
+  const totalRows = lines.reduce((sum, line) => sum + lineVisualRows(line, visualCols), 0);
+  let result;
+  if (totalRows <= maxLines) {
+    result = normalized;
+  } else {
+    const kept = [];
+    let usedRows = 0;
+    let skippedAny = false;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      const rows = lineVisualRows(line, visualCols);
+      if (usedRows + rows <= maxLines) {
+        if (!line && usedRows + rows === maxLines) {
+          skippedAny = true;
+          continue;
+        }
+        let item = line;
+        if (usedRows + rows === maxLines && (i > 0 || skippedAny)) {
+          const budgetCols = rows * visualCols;
+          if (lineDisplayCols("… " + item) <= budgetCols) {
+            item = "… " + item;
+          } else {
+            item = "… " + takeTailByCols(item, Math.max(4, budgetCols - 2));
+          }
+        }
+        kept.push(item);
+        usedRows += rows;
+        if (usedRows >= maxLines) break;
+      } else {
+        const remaining = maxLines - usedRows;
+        if (remaining > 0) {
+          const budgetCols = Math.max(4, remaining * visualCols - 2);
+          let tail = takeTailByCols(line, budgetCols);
+          const trimmed = tail.replace(/^ +/, "");
+          if (trimmed && lineVisualRows("… " + trimmed, visualCols) === remaining) {
+            tail = trimmed;
+          }
+          kept.push("… " + tail);
+        }
+        break;
+      }
+    }
+    kept.reverse();
+    result = fixDanglingTopInlineMarkers(kept).join("\n");
+  }
+  const chars = Array.from(result);
+  if (chars.length > maxChars) {
+    let start = Math.max(0, chars.length - Math.max(2, maxChars - 2));
+    while (start < chars.length && STREAMING_MODIFIER_RE.test(chars[start])) start += 1;
+    result = "… " + chars.slice(start).join("");
+  }
+  return result;
+}
+
+function processWindow(text, streaming, budget, runtime) {
+  const raw = String(text || "");
+  if (streaming) {
+    const maxChars = Number(runtime?.config?.reasoningStreamMaxChars) || 1200;
+    const maxLines = Number(runtime?.config?.reasoningStreamMaxLines) || 12;
+    return sliceFixedVisualTail(raw, { maxLines, maxChars });
+  }
+  const finalCap = Math.min(budget || 6144, Number(runtime?.config?.reasoningFinalMaxBytes) || 6144);
+  if (Buffer.byteLength(raw) <= finalCap) return raw;
+  const hint = "_（较早推理已自动省略，仅保留最近片段）_\n\n";
+  const tailRaw = utf8Tail(raw, Math.max(512, finalCap - Buffer.byteLength(hint)));
+  const nl = tailRaw.indexOf("\n");
+  const cleanTail = nl > 0 && nl < 200 ? tailRaw.slice(nl + 1) : tailRaw;
+  return hint + cleanTail.trimStart();
+}
+
+function resolveEntryChatType(runtime, entry) {
+  return String(
+    entry?.chatType
+    || (typeof runtime?.resolveChatType === "function" ? runtime.resolveChatType(entry?.chatId) : "")
+    || (typeof runtime?.getChatType === "function" ? runtime.getChatType(entry?.chatId) : "")
+    || ""
+  ).trim().toLowerCase();
 }
 
 function privateProcessDisplay(runtime, runKey, entry, display) {
-  if (runtime.resolveChatType?.(entry.chatId) !== "p2p") return null;
-  const compact = compactPrivateCard(runtime, entry);
+  const chatType = resolveEntryChatType(runtime, entry);
+  if (chatType === "group" && resolveGroupCardReasoningMode(runtime?.config) === "none") {
+    return { preview: "", pages: [] };
+  }
   const streaming = entry.state === "streaming";
   const trace = runtime.reasoningTraceByRunKey?.get(runKey);
-  if (compact && !trace?.length && !display.notes?.trim()) return { preview: "", pages: [] };
+  if (!trace?.length && !display.notes?.trim()) return { preview: "", pages: [] };
   const text = formatThinkingText({
-    reasoningTrace: compact && streaming ? trace?.slice(-4) : trace,
+    reasoningTrace: streaming ? trace?.slice(-32) : trace,
     assistantNotes: display.notes,
     state: entry.state,
   });
   const budget = processPanelBudget(display.answer);
-  if (compact) return { preview: processWindow(text, streaming, budget), pages: [] };
-  if (Buffer.byteLength(text) <= budget) return { preview: text, pages: [] };
-  if (entry.state === "streaming") {
-    return { preview: "_（仅显示最新进展，结束后分篇展示）_\n\n" + utf8Tail(text, budget), pages: [] };
-  }
-  const [first, ...pages] = splitUtf8(text, budget, CARDKIT_BODY_MAX_BYTES);
-  // 限制异常大输入的外发卡片数，超出时明确告知，并保留最新一页。
-  const limited = pages.length > 8;
-  const visible = limited ? [...pages.slice(0, 7), pages.at(-1)] : pages;
-  const hint = limited ? "过程过长，已省略部分内容，末篇保留最新进展" : "其余过程见下方续篇";
-  return { preview: first + "\n\n_（" + hint + "）_", pages: visible };
+  return { preview: processWindow(text, streaming, budget, runtime), pages: [] };
 }
 
-async function sendProcessPages(runtime, runKey, entry, display, isCurrent) {
-  if (compactPrivateCard(runtime, entry)) return true;
-  const pages = privateProcessDisplay(runtime, runKey, entry, display)?.pages || [];
-  if (!pages.length) return true;
-  const sent = entry.sentProcessPages ||= [];
-  for (const [index, content] of pages.entries()) {
-    if (!isCurrent() || runtime.resolveChatType?.(entry.chatId) !== "p2p") return false;
-    if (sent[index] === content) continue;
-    const panel = buildCardKitCollapsiblePanel({
-      title: "💭 推理过程（" + (index + 2) + "/" + (pages.length + 1) + "）",
-      titleColor: "cus-panel-blue", borderColor: "cus-panel-blue", content, expanded: true,
-    });
-    await sendInteractiveCard(runtime, {
-      chatId: entry.chatId,
-      card: {
-        schema: "2.0", config: { wide_screen_mode: true, style: { color: CARDKIT_CUSTOM_COLORS } },
-        body: { elements: [panel] },
-      },
-    });
-    sent[index] = content;
-  }
-  return isCurrent();
-}
 
 /**
  * 长消息分片：把超长正文按段落切成多块（每块 <= maxBytes），
@@ -320,7 +445,7 @@ async function sendInteractiveApprovalCard(runtime, { chatId, approval, replyToM
     chatId,
     replyToMessageId,
     replyInThread,
-    card: buildApprovalCard(approval, process.env.AGENT_BRIDGE_BACKEND || ""),
+    card: buildApprovalCard(approval, runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || ""),
   });
 }
 
@@ -330,7 +455,7 @@ async function updateInteractiveCard(runtime, { messageId, approval }) {
   }
   return patchInteractiveCard(runtime, {
     messageId,
-    card: buildApprovalResolvedCard(approval, process.env.AGENT_BRIDGE_BACKEND || ""),
+    card: buildApprovalResolvedCard(approval, runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || ""),
   });
 }
 
@@ -472,6 +597,9 @@ function isAllowedCardOperator(runtime, operatorSenderIds, senderAllowlist, chat
   ];
   if (!Array.isArray(senderAllowlist) || senderAllowlist.length === 0) {
     if (chatType === "p2p") {
+      if (runtime?.config?.privateAdminOnly) {
+        return operatorSenderIds.some((id) => id && configuredAdminIds.includes(id));
+      }
       return Boolean(openId || userId);
     }
     if (chatType !== "group") {
@@ -498,13 +626,6 @@ function isAllowedCardOperator(runtime, operatorSenderIds, senderAllowlist, chat
 
 function queueCardActionWithFeedback(runtime, normalized, feedbackText, task, { startImmediately = false } = {}) {
   runCardActionTask(runtime, (async () => {
-    const feedback = sendCardActionFeedbackByContext(runtime, normalized, feedbackText, "progress");
-    if (startImmediately) {
-      // Register window operations before waiting on the feedback network call.
-      runCardActionTask(runtime, feedback);
-    } else {
-      await feedback;
-    }
     try {
       await task();
     } catch (error) {
@@ -629,6 +750,9 @@ async function upsertAssistantReplyCard(
       cardKitGeneration: 0,
       cardKitLastStreamedText: "",
       cardKitLastStatusSignature: "",
+      cardKitLastStructuralSignature: "",
+      cardKitLastReasoningText: "",
+      cardKitHasReasoningElement: false,
       fallbackUsed: false,
     };
   }
@@ -719,9 +843,13 @@ function applyCompletedAssistantSnapshot(entry, text) {
   // partial snapshot overwrite a longer body, but avoid merging: delta text and
   // snapshot can differ in whitespace/punctuation, and a naive concat would
   // duplicate the answer.
+  const rawCompleted = String(text || "").replace(/<\/?think>/gi, "").trim();
   if (processPrefix || !accumulated || completedText.length >= accumulated.length) {
     entry.answerText = completedText;
     entry.text = completedText;
+    if (rawCompleted.length >= String(entry.rawFinalText || "").length) {
+      entry.rawFinalText = rawCompleted;
+    }
   }
 }
 
@@ -915,26 +1043,69 @@ async function flushCardKitReplyCard(runtime, runKey, entry) {
 
   const isCurrent = guardCardKitGeneration(runtime, runKey, entry);
   const terminal = isTerminalReply(entry);
+  const isStreamingCard = !entry.cardKitStatic && !terminal;
+  const canPartialStream = typeof adapter.streamCardContent === "function";
+  const useDualStream = isStreamingCard && canPartialStream;
   const display = buildAssistantDisplayContent(entry);
   const content = display.answer;
   const statusSignature = buildCardKitStatusSignature(runtime, runKey, entry);
-  const fullUpdate = statusSignature !== entry.cardKitLastStatusSignature;
-  const buildCard = () => terminal
-    ? buildCardKitFinalCard(runtime, entry, display, runKey)
-    : buildCardKitStreamingCard(runtime, runKey, entry, { content });
+  const structuralSignature = isStreamingCard
+    ? buildCardKitStructuralSignature(runtime, runKey, entry, display)
+    : statusSignature;
+  const reasoningContent = isStreamingCard
+    ? resolveStreamingReasoningContent(runtime, runKey, entry, display)
+    : "";
+  const fullUpdate = useDualStream
+    ? structuralSignature !== entry.cardKitLastStructuralSignature
+    : statusSignature !== entry.cardKitLastStatusSignature;
+  const reasoningChanged = isStreamingCard && reasoningContent !== (entry.cardKitLastReasoningText || "");
+  const contentChanged = content !== entry.cardKitLastStreamedText;
+  let lastBuiltCard = null;
+  const buildCard = () => {
+    lastBuiltCard = terminal
+      ? buildCardKitFinalCard(runtime, entry, display, runKey)
+      : buildCardKitStreamingCard(runtime, runKey, entry, { content });
+    return lastBuiltCard;
+  };
 
   if (!entry.cardKitCardId) {
-    if (!(await sendCardKitReply(runtime, runKey, entry, buildCard()))?.()) return;
-  } else if (fullUpdate || content !== entry.cardKitLastStreamedText) {
+    const card = buildCard();
+    if (!(await sendCardKitReply(runtime, runKey, entry, card))?.()) return;
+    entry.cardKitHasReasoningElement = isStreamingCard
+      && cardContainsElementId(card, CARDKIT_REASONING_ELEMENT_ID);
+  } else if (
+    fullUpdate
+    || contentChanged
+    || (reasoningChanged && entry.cardKitHasReasoningElement)
+  ) {
     try {
-      const sequence = ++entry.cardKitSequence;
       const cardId = entry.cardKitCardId;
-      if (entry.cardKitStatic || fullUpdate) {
-        await adapter.updateCardKitCard({ cardId, card: buildCard(), sequence });
+      if (entry.cardKitStatic || fullUpdate || !canPartialStream) {
+        const sequence = ++entry.cardKitSequence;
+        const card = buildCard();
+        await adapter.updateCardKitCard({ cardId, card, sequence });
+        if (!isCurrent()) return;
+        entry.cardKitHasReasoningElement = isStreamingCard
+          && cardContainsElementId(lastBuiltCard, CARDKIT_REASONING_ELEMENT_ID);
       } else {
-        await adapter.streamCardContent({
-          cardId, elementId: CARDKIT_STREAMING_ELEMENT_ID, content, sequence,
-        });
+        if (reasoningChanged && entry.cardKitHasReasoningElement) {
+          await adapter.streamCardContent({
+            cardId,
+            elementId: CARDKIT_REASONING_ELEMENT_ID,
+            content: reasoningContent,
+            sequence: ++entry.cardKitSequence,
+          });
+          if (!isCurrent()) return;
+        }
+        if (contentChanged) {
+          await adapter.streamCardContent({
+            cardId,
+            elementId: CARDKIT_STREAMING_ELEMENT_ID,
+            content,
+            sequence: ++entry.cardKitSequence,
+          });
+          if (!isCurrent()) return;
+        }
       }
     } catch (error) {
       if (!isCurrent()) return;
@@ -950,15 +1121,102 @@ async function flushCardKitReplyCard(runtime, runKey, entry) {
       entry.messageId = "";
       return flushCardKitReplyCard(runtime, runKey, entry);
     }
-    if (!isCurrent()) return;
   }
 
   entry.cardKitLastStreamedText = content;
   entry.cardKitLastStatusSignature = statusSignature;
+  entry.cardKitLastStructuralSignature = structuralSignature;
+  entry.cardKitLastReasoningText = reasoningContent;
   if (!terminal) return;
 
   const ownsFinalCard = guardCardKitGeneration(runtime, runKey, entry);
   return () => finishReplyCard(runtime, runKey, entry, display, statusSignature, ownsFinalCard);
+}
+
+async function sendTextFallback(runtime, { chatId, text, replyToMessageId = "" }) {
+  if (!chatId || !text) {
+    return;
+  }
+  if (typeof runtime?.sendTextMessage === "function") {
+    await runtime.sendTextMessage({ chatId, text, replyToMessageId });
+    return;
+  }
+  if (typeof runtime?.requireFeishuAdapter !== "function") {
+    throw new Error("no text fallback sender available");
+  }
+  const adapter = runtime.requireFeishuAdapter();
+  if (typeof adapter?.sendTextMessage === "function") {
+    await adapter.sendTextMessage({ chatId, text, replyToMessageId });
+    return;
+  }
+  if (typeof adapter?.sendResourceMessage === "function") {
+    await adapter.sendResourceMessage({
+      chatId,
+      replyToMessageId,
+      msgType: "text",
+      content: JSON.stringify({ text }),
+    });
+    return;
+  }
+  throw new Error("no text fallback sender available");
+}
+
+function hasTextFallbackSender(runtime) {
+  if (typeof runtime?.sendTextMessage === "function") {
+    return true;
+  }
+  if (typeof runtime?.requireFeishuAdapter !== "function") {
+    return false;
+  }
+  try {
+    const adapter = runtime.requireFeishuAdapter();
+    return typeof adapter?.sendTextMessage === "function"
+      || typeof adapter?.sendResourceMessage === "function";
+  } catch {
+    return false;
+  }
+}
+
+async function sendLongAnswerFallback(runtime, entry, chunks, reasonLabel, fullAnswer = "") {
+  if (!hasTextFallbackSender(runtime)) {
+    console.warn(`[codex-im] long answer text fallback unavailable (${reasonLabel}): chat=${entry.chatId}`);
+    return;
+  }
+  const replyToMessageId = entry.messageId || entry.replyToMessageId || "";
+  if (!chunks.length) {
+    try {
+      await sendTextFallback(runtime, {
+        chatId: entry.chatId,
+        text: `（${reasonLabel}，完整内容已展示在上方卡片中。）`,
+        replyToMessageId,
+      });
+    } catch (fallbackError) {
+      console.warn(`[codex-im] long answer fallback notice failed: ${fallbackError.message}`);
+    }
+    return;
+  }
+  const joinedChunks = chunks.join("\n\n");
+  // formatCardKitAssistantMarkdown 在 24KB 处会截断并附带提示，此时必须回退发送 fullAnswer，避免丢失 24KB 之后的尾部内容。
+  const chunksClipped = Boolean(fullAnswer) && joinedChunks.includes("_内容过长，已截断显示。_");
+  const fallbackSource = chunksClipped ? fullAnswer : joinedChunks;
+  const fallbackLabel = chunksClipped ? "完整正文" : "续篇";
+  const fallbackParts = splitLongText(fallbackSource, 12 * 1024);
+  for (let i = 0; i < fallbackParts.length; i += 1) {
+    const header = fallbackParts.length > 1
+      ? `（${reasonLabel}，以下为${fallbackLabel} ${i + 1}/${fallbackParts.length}）\n\n`
+      : `（${reasonLabel}，以下为${chunksClipped ? "完整正文" : "剩余内容"}）\n\n`;
+    try {
+      await sendTextFallback(runtime, {
+        chatId: entry.chatId,
+        text: `${header}${fallbackParts[i]}`,
+        replyToMessageId,
+      });
+    } catch (fallbackError) {
+      console.warn(
+        `[codex-im] long answer text fallback failed (${i + 1}/${fallbackParts.length}): ${fallbackError.message}`
+      );
+    }
+  }
 }
 
 async function finishReplyCard(runtime, runKey, entry, display, statusSignature, ownsFinalCard) {
@@ -972,20 +1230,34 @@ async function finishReplyCard(runtime, runKey, entry, display, statusSignature,
     return false;
   };
   if (!canFinalize()) return;
-  // If a late tail forces another render, don't resend already delivered pieces.
-  const sentChunks = entry.cardKitSentChunks ||= [];
-  for (let i = 0; i < chunks.length; i++) {
-    if (chunks[i] === sentChunks[i]) continue;
-    await sendInfoCardMessage(runtime, {
-      chatId: entry.chatId,
-      text: `**📄 续篇 ${i + 2}/${chunks.length + 1}**\n\n${chunks[i]}`,
-      kind: "info",
-    });
-    if (!ownsFinalCard()) return;
-    sentChunks[i] = chunks[i];
-    if (!canFinalize()) return;
+  // Zero continuation cards: whenever the answer is truncated (chunks.length > 0)
+  // or exceeds the configured threshold, send one native .md file attachment.
+  const fullAnswer = display.fullAnswer || [display.answer, ...chunks].filter(Boolean).join("\n\n");
+  const threshold = Number(runtime?.config?.finalAnswerFileThresholdBytes) || CARDKIT_BODY_MAX_BYTES;
+  const shouldSendAttachment = chunks.length > 0
+    || (Boolean(fullAnswer) && Buffer.byteLength(fullAnswer, "utf8") > threshold);
+  if (shouldSendAttachment && !entry.finalAnswerAttachmentSent) {
+    if (typeof runtime.sendFileMessage === "function") {
+      try {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        await runtime.sendFileMessage({
+          chatId: entry.chatId,
+          fileName: `reply-${stamp}.md`,
+          fileBuffer: Buffer.from(fullAnswer, "utf8"),
+          fileType: "stream",
+          msgType: "file",
+          replyToMessageId: entry.messageId || entry.replyToMessageId || "",
+        });
+        entry.finalAnswerAttachmentSent = true;
+      } catch (error) {
+        console.warn(`[codex-im] long answer .md attachment failed: ${error.message}`);
+        await sendLongAnswerFallback(runtime, entry, chunks, ".md 附件发送失败", fullAnswer);
+      }
+    } else {
+      console.warn(`[codex-im] long answer .md attachment skipped (sendFileMessage unavailable): chat=${entry.chatId}`);
+      await sendLongAnswerFallback(runtime, entry, chunks, "未配置 .md 附件发送", fullAnswer);
+    }
   }
-  if (!(await sendProcessPages(runtime, runKey, entry, display, canFinalize))) return;
   runtime.disposeReplyRunState(runKey, entry.threadId);
   return { providerReceipt: entry.messageId };
 }
@@ -994,6 +1266,9 @@ async function endCardKitStreaming(runtime, runKey, entry) {
   entry.cardKitGeneration += 1;
   entry.cardKitStatic = true;
   entry.cardKitLastStatusSignature = "";
+  entry.cardKitLastStructuralSignature = "";
+  entry.cardKitLastReasoningText = "";
+  entry.cardKitHasReasoningElement = false;
   const isCurrent = guardCardKitGeneration(runtime, runKey, entry);
   try {
     await runtime.requireFeishuAdapter().setCardStreamingMode({
@@ -1024,7 +1299,9 @@ function buildCardKitStreamingCard(runtime, runKey, entry, options = {}) {
     schema: "2.0",
     config: {
       streaming_mode: !entry.cardKitStatic,
+      ...(!entry.cardKitStatic ? { streaming_config: STREAMING_CONFIG } : {}),
       wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       style: {
         color: CARDKIT_CUSTOM_COLORS,
@@ -1033,13 +1310,12 @@ function buildCardKitStreamingCard(runtime, runKey, entry, options = {}) {
         content: buildCardKitSummary(content, entry.state),
       },
     },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: buildCardKitHeaderTitle(entry, runtime),
-      },
-      template: buildCardKitHeaderTemplate(entry),
-    },
+    header: buildCardKitHeader({
+      title: buildCardKitHeaderTitle(entry, runtime),
+      subtitle: buildCardKitHeaderSubtitle(runtime, entry),
+      template: buildCardKitHeaderTemplate(entry, runtime),
+      tags: buildCardKitHeaderTags(runtime, entry),
+    }),
     body: {
       elements,
     },
@@ -1133,18 +1409,21 @@ function buildCardKitFinalCard(runtime, entry, displayOverride, runKey = codexMe
     ...buildCardKitOutputElements(runtime, content),
   ];
 
+  let ctx = null;
   if (footerElements.length) {
     const contextText = formatContextText(runtime.latestTokenUsageByThreadId.get(entry.threadId));
-    const ctx = contextText ? parseContextPercent(contextText) : null;
+    ctx = contextText ? parseContextPercent(contextText) : null;
     elements.push(buildCardKitFooterDivider(ctx?.pct));
     elements.push(...footerElements);
   }
+
 
   return {
     schema: "2.0",
     config: {
       streaming_mode: false,
       wide_screen_mode: true,
+      width_mode: "fill",
       update_multi: true,
       style: {
         color: CARDKIT_CUSTOM_COLORS,
@@ -1153,15 +1432,31 @@ function buildCardKitFinalCard(runtime, entry, displayOverride, runKey = codexMe
         content: buildCardKitSummary(content, entry.state),
       },
     },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: buildCardKitHeaderTitle(entry),
-      },
-      template: buildCardKitHeaderTemplate(entry),
-    },
+    header: buildCardKitHeader({
+      title: buildCardKitHeaderTitle(entry, runtime),
+      subtitle: buildCardKitHeaderSubtitle(runtime, entry),
+      template: buildCardKitHeaderTemplate(entry, runtime),
+      tags: buildCardKitHeaderTags(runtime, entry),
+    }),
     body: { elements },
   };
+}
+
+function buildOutputSegmentElements(markdownText) {
+  const segments = splitMarkdownWithNativeTables(markdownText);
+  const hasTable = segments.some((seg) => seg?.type === "table");
+  if (!hasTable) {
+    return [buildCardKitBodyContainer(markdownText)];
+  }
+  const elements = [];
+  for (const seg of segments) {
+    if (seg.type === "table" && seg.element) {
+      elements.push(seg.element);
+    } else if (seg.type === "markdown" && String(seg.content || "").trim()) {
+      elements.push(buildCardKitBodyContainer(seg.content));
+    }
+  }
+  return elements.length ? elements : [buildCardKitBodyContainer(markdownText)];
 }
 
 function buildCardKitOutputElements(runtime, content) {
@@ -1170,18 +1465,69 @@ function buildCardKitOutputElements(runtime, content) {
     visibleTailRatio: visibleTailPercent / 100,
   });
   if (!split.collapsedContent) {
-    return [buildCardKitBodyContainer(split.visibleContent)];
+    return buildOutputSegmentElements(split.visibleContent);
   }
+  const collapsedElements = buildOutputSegmentElements(split.collapsedContent);
   return [
     buildCardKitCollapsiblePanel({
       title: "📄 输出结果 · 展开全文",
-      content: buildCardKitBodyContainer(split.collapsedContent),
+      content: collapsedElements.length === 1 ? collapsedElements[0] : collapsedElements,
       titleColor: "cus-panel-purple",
       borderColor: "cus-panel-purple",
       expanded: false,
     }),
-    buildCardKitBodyContainer(split.visibleContent),
+    ...buildOutputSegmentElements(split.visibleContent),
   ];
+}
+
+function buildExportTitle(entry, display) {
+  const source = String(display?.fullAnswer || display?.answer || "");
+  const headingMatch = source.match(/^#{1,3}\s+(.+)$/m);
+  const rawTitle = headingMatch
+    ? headingMatch[1]
+    : source.split("\n").find((line) => line.trim()) || "";
+  const clean = rawTitle
+    .replace(/[*_`#>[\]()~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean) {
+    return clean.slice(0, 60);
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+  return `回复归档 ${stamp}`;
+}
+
+function cacheCompletedAnswerForExport(runtime, entry, display) {
+  if (!runtime || entry?.state !== "completed") {
+    return "";
+  }
+  const markdown = String(display?.fullAnswer || display?.answer || "");
+  if (!markdown.trim()) {
+    return "";
+  }
+  if (!(runtime.completedAnswersByExportKey instanceof Map)) {
+    runtime.completedAnswersByExportKey = new Map();
+  }
+  const cache = runtime.completedAnswersByExportKey;
+  if (!entry.exportKey) {
+    entry.exportKey = `exp_${crypto.randomBytes(6).toString("hex")}`;
+  }
+  if (cache.has(entry.exportKey)) {
+    cache.delete(entry.exportKey);
+  }
+  cache.set(entry.exportKey, {
+    markdown,
+    title: buildExportTitle(entry, display),
+    chatId: entry.chatId || "",
+    threadId: entry.threadId || "",
+    createdAt: Date.now(),
+  });
+  while (cache.size > EXPORT_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  return entry.exportKey;
 }
 
 function buildCardKitStatusPanels(runtime, runKey, entry) {
@@ -1190,13 +1536,10 @@ function buildCardKitStatusPanels(runtime, runKey, entry) {
   const elapsed = formatReplyElapsed(entry.startedAt);
   const tokenUsage = runtime.latestTokenUsageByThreadId.get(entry.threadId);
   const display = buildAssistantDisplayContent(entry);
-  const chatType = typeof runtime.resolveChatType === "function"
-    ? runtime.resolveChatType(entry?.chatId)
-    : "";
+  const chatType = resolveEntryChatType(runtime, entry);
   const reasoningMode = chatType === "group"
     ? resolveGroupCardReasoningMode(runtime?.config)
     : "full";
-  const chuangOsP2p = isChuangOsP2pChat(chatType);
   const processDisplay = privateProcessDisplay(runtime, runKey, entry, display);
   const privatePageCount = processDisplay?.pages?.length
     ? processDisplay.pages.length + 1
@@ -1222,7 +1565,6 @@ function buildCardKitStatusPanels(runtime, runKey, entry) {
       assistantNotes: display.notes,
       toolTrace,
       reasoningMode,
-      chuangOsP2p,
     }),
   ].filter(Boolean);
 }
@@ -1241,7 +1583,6 @@ function buildGroupReasoningPanel(runtime, entry, {
   assistantNotes,
   toolTrace,
   reasoningMode,
-  chuangOsP2p = false,
 }) {
   const isStreaming = entry.state === "streaming";
   if (reasoningMode === "none") {
@@ -1263,7 +1604,6 @@ function buildGroupReasoningPanel(runtime, entry, {
     tokenUsage,
     assistantNotes,
     toolTrace,
-    chuangOsP2p,
   });
   if (reasoningMode === "brief") {
     const briefText = fullText.split("\n").slice(0, 2).join("\n");
@@ -1284,15 +1624,11 @@ function buildGroupReasoningPanel(runtime, entry, {
     content: fullText,
     titleColor: "cus-panel-blue",
     borderColor: "cus-panel-blue",
-    expanded: isStreaming || chuangOsP2p || (!compactPrivateCard(runtime, entry) && runtime.resolveChatType?.(entry.chatId) === "p2p"
-      && (normalizeReasoningTrace(reasoningTrace).length > 0 || Boolean(assistantNotes?.trim()))),
+    expanded: isStreaming,
+    elementId: isStreaming && !entry.cardKitStatic && reasoningMode === "full"
+      ? CARDKIT_REASONING_ELEMENT_ID
+      : "",
   });
-}
-
-// 仅小创后端且明确私聊 p2p 时启用公开过程增强展示，其他场景保持原样。
-function isChuangOsP2pChat(chatType) {
-  return chatType === "p2p"
-    && String(process.env.AGENT_BRIDGE_BACKEND || "").trim().toLowerCase() === "chuang-os";
 }
 
 function resolveGroupCardReasoningMode(config) {
@@ -1307,11 +1643,24 @@ function buildCardKitCollapsiblePanel({
   titleColor,
   borderColor,
   textSize = "notation",
+  elementId = "",
 }) {
+  const elements = Array.isArray(content)
+    ? content
+    : (typeof content === "object" && content
+      ? [content]
+      : [{
+        tag: "markdown",
+        content,
+        text_size: textSize,
+        ...(elementId ? { element_id: elementId } : {}),
+      }]);
   return {
     tag: "collapsible_panel",
     expanded: Boolean(expanded),
+    vertical_spacing: "4px",
     header: {
+      width: "auto_when_fold",
       title: {
         tag: titleColor ? "markdown" : "plain_text",
         content: titleColor ? `<font color='${titleColor}'>${title}</font>` : title,
@@ -1326,9 +1675,7 @@ function buildCardKitCollapsiblePanel({
     },
     border: { color: borderColor || "grey", corner_radius: "5px" },
     padding: "8px 8px 8px 8px",
-    elements: typeof content === "object" && content
-      ? [content]
-      : [{ tag: "markdown", content, text_size: textSize }],
+    elements,
   };
 }
 
@@ -1376,6 +1723,70 @@ function buildCardKitStatusSignature(runtime, runKey, entry) {
   });
 }
 
+function cardContainsElementId(node, elementId) {
+  if (!node || typeof node !== "object" || !elementId) return false;
+  if (node.element_id === elementId) return true;
+  if (Array.isArray(node)) {
+    return node.some((item) => cardContainsElementId(item, elementId));
+  }
+  return Object.values(node).some((value) => cardContainsElementId(value, elementId));
+}
+
+function hasStreamingReasoningPanel(runtime, runKey, entry, display) {
+  if (entry?.state !== "streaming" || entry?.cardKitStatic) return false;
+  const chatType = resolveEntryChatType(runtime, entry);
+  const reasoningMode = chatType === "group"
+    ? resolveGroupCardReasoningMode(runtime?.config)
+    : "full";
+  if (reasoningMode !== "full") return false;
+  if (!compactPrivateCard(runtime, entry)) return true;
+  const resolvedDisplay = display || buildAssistantDisplayContent(entry);
+  const processDisplay = privateProcessDisplay(runtime, runKey, entry, resolvedDisplay);
+  return Boolean(processDisplay?.preview);
+}
+
+function resolveStreamingReasoningContent(runtime, runKey, entry, display) {
+  if (entry?.state !== "streaming" || entry?.cardKitStatic) return "";
+  const chatType = resolveEntryChatType(runtime, entry);
+  const reasoningMode = chatType === "group"
+    ? resolveGroupCardReasoningMode(runtime?.config)
+    : "full";
+  if (reasoningMode !== "full") return "";
+  const resolvedDisplay = display || buildAssistantDisplayContent(entry);
+  const processDisplay = privateProcessDisplay(runtime, runKey, entry, resolvedDisplay);
+  if (compactPrivateCard(runtime, entry) && !processDisplay?.preview) return "";
+  return processDisplay?.preview || formatThinkingText({
+    state: entry.state,
+    elapsed: formatReplyElapsed(entry.startedAt),
+    reasoningTrace: runtime.reasoningTraceByRunKey?.get(runKey),
+    tokenUsage: runtime.latestTokenUsageByThreadId.get(entry.threadId),
+    assistantNotes: resolvedDisplay.notes,
+    toolTrace: runtime.toolTraceByRunKey.get(runKey),
+  });
+}
+
+function buildCardKitStructuralSignature(runtime, runKey, entry, display) {
+  const toolItems = runtime.toolItemIdsByRunKey.get(runKey);
+  const toolTrace = runtime.toolTraceByRunKey.get(runKey);
+  const tokenUsage = runtime.latestTokenUsageByThreadId.get(entry.threadId);
+  const resolvedDisplay = display || buildAssistantDisplayContent(entry);
+  return JSON.stringify({
+    state: entry.state,
+    progress: progressView(runtime, runKey, entry),
+    progressHeartbeatAt: entry.progressHeartbeatAt || 0,
+    header: entry.compactCard ? buildCardKitHeaderTitle(entry, runtime) : undefined,
+    toolCount: toolItems instanceof Set ? toolItems.size : 0,
+    toolTrace: Array.isArray(toolTrace) ? toolTrace.filter(Boolean) : [],
+    hasReasoningPanel: hasStreamingReasoningPanel(runtime, runKey, entry, resolvedDisplay),
+    contextUsed: Number(tokenUsage?.last?.totalTokens || 0),
+    contextWindow: Number(tokenUsage?.modelContextWindow || 0),
+    cache: formatCacheText(tokenUsage, entry.turnId),
+    reasoning: Number(tokenUsage?.last?.reasoningOutputTokens || 0),
+    notes: resolvedDisplay.notes,
+    processPanelBudget: processPanelBudget(resolvedDisplay.answer),
+  });
+}
+
 function resolveAssistantReplyContent(entry) {
   if (entry.codexDraft?.preview && entry.state !== "failed") return entry.codexDraft.preview;
   const answerText = typeof entry.answerText === "string" ? entry.answerText.trim() : "";
@@ -1404,8 +1815,8 @@ function buildAssistantDisplayContent(entry) {
     return {
       answer: streamingOverflow
         ? (entry.compactCard
-          ? "_（正在显示最新正文，完成后分篇发送）_\n\n" + utf8Tail(answer, 1536)
-          : splitUtf8(answer, CARDKIT_BODY_MAX_BYTES)[0] + "\n\n_（长回复将在完成后分篇展示）_")
+          ? "_（正在显示最新正文，完成后完整展示）_\n\n" + utf8Tail(answer, 1536)
+          : splitUtf8(answer, CARDKIT_BODY_MAX_BYTES)[0] + "\n\n_（长回复完成后将附带 .md 文件）_")
         : answer,
       notes: explicitProcessText ? formatCardKitThinkingMarkdown(explicitProcessText) : "",
     };
@@ -1414,17 +1825,20 @@ function buildAssistantDisplayContent(entry) {
     ? { answerText: raw, preAnswerText: explicitProcessText }
     : splitAssistantReplyForDisplay(raw);
   const formattedAnswer = formatCardKitAssistantMarkdown(split.answerText);
+  const fullAnswer = String(entry.rawFinalText || raw || "").replace(/<\/?think>/gi, "").trim();
   if (Buffer.byteLength(formattedAnswer, "utf8") > CARDKIT_BODY_MAX_BYTES) {
     const chunks = splitLongText(formattedAnswer, CARDKIT_BODY_MAX_BYTES);
     const first = chunks[0] || formattedAnswer;
     return {
-      answer: `${first}\n\n_（回复较长，剩余内容已分片发送，请往下看）_`,
+      answer: `${first}\n\n_（回复较长，完整内容见下方 .md 附件）_`,
+      fullAnswer,
       notes: formatCardKitThinkingMarkdown(split.preAnswerText),
       chunks: chunks.slice(1),
     };
   }
   return {
     answer: formattedAnswer,
+    fullAnswer,
     notes: formatCardKitThinkingMarkdown(split.preAnswerText),
   };
 }
@@ -1473,7 +1887,7 @@ function resolveReplyCardModel(runtime, entry) {
 
   return resolveConfiguredReplyModel(runtime, entry?.threadId)
     || String(runtime?.config?.defaultCodexModel || "").trim()
-    || resolveAgentMeta(process.env.AGENT_BRIDGE_BACKEND || "").name;
+    || resolveAgentMeta(runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "").name;
 }
 
 function resolveReplyCardEffort(runtime, entry) {
@@ -1548,13 +1962,6 @@ function parseContextPercent(contextText) {
   };
 }
 
-function buildEmojiProgressBar(pct, width = 5) {
-  const raw = Math.round((pct / 100) * width);
-  const filled = pct > 0 ? Math.max(1, Math.min(width, raw)) : 0;
-  const block = pct >= 90 ? "🟥" : pct >= 70 ? "🟧" : "🟩";
-  return block.repeat(filled) + "⬜".repeat(width - filled);
-}
-
 function buildNativeProgressBarText(pct, cells = 7) {
   const safePct = Math.max(0, Math.min(100, Number(pct) || 0));
   const filled = safePct > 0 ? Math.max(1, Math.round((safePct / 100) * cells)) : 0;
@@ -1566,29 +1973,101 @@ function buildNativeProgressBarText(pct, cells = 7) {
   return parts.join(" ");
 }
 
-function buildCardKitHeaderTitle(entry, runtime) {
-  if (entry?.state === "failed") {
-    return "🔴 未完成";
-  }
-  if (entry?.state === "completed") {
-    return "✅ 已完成";
-  }
-  if (entry?.compactCard && runtime) {
-    if (runtime.interactions?.hasWaiting(entry.threadId, entry.turnId)) return "🟠 等待交互结果";
-    if (entry.showingProgress && /重试|重连/.test(entry.text)) return "🟡 正在重试";
-    const last = runtime?.activeTurnLastActivityAtByThreadId?.get(entry.threadId);
-    const quiet = Math.floor(((entry.progressHeartbeatAt || Date.now()) - last) / 1000);
-    if (quiet >= 60) return "🟡 已有 " + quiet + " 秒未收到新进展";
-  }
-  return "🟡 正在回复";
+function resolveEntryWorkspaceRoot(runtime, entry) {
+  const threadId = typeof entry?.threadId === "string" ? entry.threadId.trim() : "";
+  if (!threadId) return "";
+  return typeof runtime?.resolveWorkspaceRootForThread === "function"
+    ? (runtime.resolveWorkspaceRootForThread(threadId) || "")
+    : (runtime?.workspaceRootByThreadId?.get?.(threadId) || "");
 }
 
-function buildCardKitHeaderTemplate(entry) {
+function buildCardKitHeaderSubtitle(runtime, entry) {
+  const parts = [];
+  const workspaceRoot = resolveEntryWorkspaceRoot(runtime, entry);
+  const baseName = workspaceRoot ? path.basename(String(workspaceRoot).replace(/[\\/]+$/, "")) : "";
+  if (baseName) {
+    parts.push(baseName);
+  }
+  const elapsed = formatReplyElapsed(entry?.startedAt);
+  if (elapsed) {
+    parts.push(elapsed);
+  }
+  if (!parts.length) {
+    return "";
+  }
+  let subtitle = parts.join(" · ");
+  if (subtitle.length > 40) {
+    if (elapsed && baseName) {
+      const maxBaseLen = Math.max(1, 40 - elapsed.length - 3 - 1);
+      subtitle = `${baseName.slice(0, maxBaseLen)}… · ${elapsed}`;
+    } else {
+      subtitle = `${subtitle.slice(0, 39)}…`;
+    }
+  }
+  return subtitle;
+}
+
+function parseCachePct(tokenUsage, turnId) {
+  const cacheText = formatCacheText(tokenUsage, turnId);
+  if (!cacheText) return null;
+  const match = cacheText.match(/(\d+(?:\.\d+)?)%/);
+  if (!match) return null;
+  const pct = Number(match[1]);
+  return Number.isFinite(pct) ? pct : null;
+}
+
+function buildCardKitHeaderTags(runtime, entry) {
+  const tokenUsage = runtime?.latestTokenUsageByThreadId?.get?.(entry?.threadId);
+  const cachePct = parseCachePct(tokenUsage, entry?.turnId);
+  const accessMode = entry?.accessMode
+    || runtime?.pendingChatContextByThreadId?.get?.(entry?.threadId)?.accessMode
+    || "";
+  return buildHeaderTags({
+    model: resolveReplyCardModel(runtime, entry),
+    effort: resolveReplyCardEffort(runtime, entry),
+    cachePct,
+    accessMode,
+  });
+}
+
+function buildCardKitHeaderTitle(entry, runtime) {
+  const chatType = typeof runtime?.resolveChatType === "function"
+    ? runtime.resolveChatType(entry?.chatId)
+    : "";
+  const isTeam = chatType === "group" && Array.isArray(runtime?.config?.teamGroupChats)
+    && runtime.config.teamGroupChats.includes(entry?.chatId);
+  const botPrefix = isTeam
+    ? `[${resolveAgentMeta(runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "").name}] `
+    : "";
+  if (entry?.state === "failed") {
+    return `${botPrefix}🔴 未完成`;
+  }
+  if (entry?.state === "completed") {
+    return `${botPrefix}✅ 已完成`;
+  }
+  if (runtime?.interactions?.hasWaiting?.(entry?.threadId, entry?.turnId)
+    || runtime?.pendingApprovalByThreadId?.has?.(entry?.threadId)) {
+    return `${botPrefix}🟠 等待确认`;
+  }
+  if (entry?.compactCard && runtime) {
+    if (entry.showingProgress && /重试|重连/.test(entry.text)) return `${botPrefix}🟡 正在重试`;
+    const last = runtime?.activeTurnLastActivityAtByThreadId?.get(entry.threadId);
+    const quiet = Math.floor(((entry.progressHeartbeatAt || Date.now()) - last) / 1000);
+    if (quiet >= 60) return `${botPrefix}🟡 已有 ${quiet} 秒未收到新进展`;
+  }
+  return `${botPrefix}🟡 正在回复`;
+}
+
+function buildCardKitHeaderTemplate(entry, runtime) {
   if (entry?.state === "failed") {
     return "red";
   }
   if (entry?.state === "completed") {
     return "green";
+  }
+  if (runtime?.interactions?.hasWaiting?.(entry?.threadId, entry?.turnId)
+    || runtime?.pendingApprovalByThreadId?.has?.(entry?.threadId)) {
+    return "orange";
   }
   return "indigo";
 }
@@ -1617,13 +2096,10 @@ function buildLegacyReplyCard(runtime, runKey, entry) {
   const legacyDisplay = entry.state === "completed" && !entry.hasFinalAnswer
     ? splitAssistantReplyForDisplay(resolveAssistantReplyContent(entry))
     : { answerText: entry.codexDraft?.preview || entry.text };
-  const chatType = typeof runtime.resolveChatType === "function"
-    ? runtime.resolveChatType(entry?.chatId)
-    : "";
+  const chatType = resolveEntryChatType(runtime, entry);
   const reasoningMode = chatType === "group"
     ? resolveGroupCardReasoningMode(runtime?.config)
     : "full";
-  const chuangOsP2p = isChuangOsP2pChat(chatType);
   const display = buildAssistantDisplayContent(entry);
   let thinkingText = privateProcessDisplay(runtime, runKey, entry, display)?.preview ?? formatThinkingText({
     state: entry.state,
@@ -1632,7 +2108,6 @@ function buildLegacyReplyCard(runtime, runKey, entry) {
     tokenUsage,
     assistantNotes: display.notes,
     toolTrace: runtime.toolTraceByRunKey.get(runKey),
-    chuangOsP2p,
   });
   if (reasoningMode === "none") {
     thinkingText = entry.state === "streaming"
@@ -1656,11 +2131,8 @@ function buildLegacyReplyCard(runtime, runKey, entry) {
     contextText: formatContextText(tokenUsage),
     toolCountText: formatToolCountText(runtime.toolItemIdsByRunKey.get(runKey)),
     outputVisibleTailPercent: runtime?.config?.outputVisibleTailPercent,
-    // 旧卡降级时也让小创私聊的公开摘要/过程说明默认可见。
-    thinkingPanelExpanded: compact ? entry.state === "streaming" : chuangOsP2p || (chatType === "p2p"
-      && (normalizeReasoningTrace(runtime.reasoningTraceByRunKey?.get(runKey)).length > 0
-        || Boolean(buildAssistantDisplayContent(entry).notes?.trim()))),
-    backend: process.env.AGENT_BRIDGE_BACKEND || "",
+    thinkingPanelExpanded: entry.state === "streaming",
+    backend: runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "",
   });
 }
 
@@ -1691,7 +2163,6 @@ async function flushLegacyReplyCard(runtime, runKey, entry) {
       return finishReplyCard(runtime, runKey, entry, buildAssistantDisplayContent(entry),
         buildCardKitStatusSignature(runtime, runKey, entry), isCurrent);
     }
-    if (!(await sendProcessPages(runtime, runKey, entry, buildAssistantDisplayContent(entry), isCurrent))) return;
     runtime.disposeReplyRunState(runKey, entry.threadId);
   }
   return { providerReceipt: entry.messageId };
@@ -1731,8 +2202,15 @@ async function refreshStreamingStatus(runtime, now = Date.now()) {
   for (const [runKey, entry] of runtime.replyCardByRunKey) {
     if (entry.state !== "streaming" || !entry.messageId
       || runtime.activeTurnIdByThreadId.get(entry.threadId) !== entry.turnId
-      || runtime.replyFlushInFlightByRunKey.has(runKey)
-      || now - (entry.progressHeartbeatAt || 0) < 15000) continue;
+      || runtime.replyFlushInFlightByRunKey.has(runKey)) continue;
+    const lastActivity = Number(runtime.activeTurnLastActivityAtByThreadId?.get(entry.threadId) || entry.startedAt || now);
+    const waiting = Boolean(
+      runtime.interactions?.hasWaiting?.(entry.threadId, entry.turnId)
+      || runtime.pendingApprovalByThreadId?.has?.(entry.threadId)
+    );
+    // Only heartbeat when actually waiting or silent >= 60s (avoids 15s full-card spam).
+    if (!waiting && now - lastActivity < 60000) continue;
+    if (now - (entry.progressHeartbeatAt || 0) < 30000) continue;
     entry.progressHeartbeatAt = now;
     updates.push(scheduleReplyCardFlush(runtime, runKey, { immediate: true }));
   }
@@ -1979,6 +2457,7 @@ module.exports = {
   sendInteractiveApprovalCard,
   sendInteractiveCard,
   shouldUseCardKitReply,
+  sliceFixedVisualTail,
   updateInteractiveCard,
   upsertAssistantReplyCard,
 };

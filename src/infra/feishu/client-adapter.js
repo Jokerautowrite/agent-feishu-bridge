@@ -144,7 +144,8 @@ class FeishuClientAdapter {
 
   /**
    * 机器人退出指定群聊（或移除成员）。
-   * DELETE /open-apis/im/v1/chats/{chat_id}/members/{member_id}?member_id_type=open_id
+   * DELETE /open-apis/im/v1/chats/{chat_id}/members?member_id_type=open_id
+   * Body: { id_list: [memberOpenId] }
    * 传机器人自身 open_id 即实现“自动退群”。
    */
   async leaveGroup(chatId, memberOpenId) {
@@ -154,10 +155,13 @@ class FeishuClientAdapter {
       throw new Error("Feishu leave group requires chatId and member open id");
     }
     const response = await this.request({
-      url: `/open-apis/im/v1/chats/${encodeURIComponent(normalizedChatId)}/members/${encodeURIComponent(normalizedMemberId)}`,
+      url: `/open-apis/im/v1/chats/${encodeURIComponent(normalizedChatId)}/members`,
       method: "DELETE",
       params: {
         member_id_type: "open_id",
+      },
+      data: {
+        id_list: [normalizedMemberId],
       },
     });
     assertFeishuBusinessOk(response, "chat.member.delete");
@@ -246,6 +250,20 @@ class FeishuClientAdapter {
       replyInThread,
       msgType: "image",
       content: JSON.stringify({ image_key: imageKey }),
+    });
+  }
+
+  async sendTextMessage({ chatId, text, replyToMessageId = "", replyInThread = false }) {
+    const normalizedText = typeof text === "string" ? text.trim() : "";
+    if (!normalizedText) {
+      throw new Error("Feishu sendTextMessage requires non-empty text");
+    }
+    return this.sendResourceMessage({
+      chatId,
+      replyToMessageId,
+      replyInThread,
+      msgType: "text",
+      content: JSON.stringify({ text: normalizedText }),
     });
   }
 
@@ -439,7 +457,7 @@ class FeishuClientAdapter {
 
   async deleteReaction({ messageId, reactionId }) {
     const deleteReaction = resolveDeleteReactionMethod(this.client);
-    return this.executeGuarded("DELETE", "messageReaction.delete", () => (
+    const response = await this.executeGuarded("DELETE", "messageReaction.delete", () => (
       deleteReaction.call(
         this.client.im?.v1?.messageReaction || this.client.im?.messageReaction || this.client,
         {
@@ -450,6 +468,8 @@ class FeishuClientAdapter {
         }
       )
     ));
+    assertFeishuBusinessOk(response, "messageReaction.delete");
+    return response;
   }
 
   async uploadFile({ fileName, fileBuffer, fileType = "stream", duration = null }) {
@@ -468,6 +488,7 @@ class FeishuClientAdapter {
         data,
       })
     ));
+    assertFeishuBusinessOk(response, "file.create");
     return normalizeIdentifier(response?.file_key || response?.data?.file_key);
   }
 
@@ -481,6 +502,7 @@ class FeishuClientAdapter {
         },
       })
     ));
+    assertFeishuBusinessOk(response, "image.create");
     return normalizeIdentifier(response?.image_key || response?.data?.image_key);
   }
 

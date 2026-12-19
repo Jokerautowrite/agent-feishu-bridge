@@ -1,6 +1,5 @@
 const COMMAND_PREFIXES = [
-  "/openclaw ", "/opencode ", "/claude ", "/hermes ",
-  "/chuang ", "/codex ", "/grok ", "/gemini ", "/",
+  "/opencode ", "/claude ", "/chuang ", "/codex ", "/gemini ", "/antigravity ", "/",
 ];
 
 function extractBindPath(text) {

@@ -14,17 +14,27 @@ const NEW_ENV_PREFIX = "AGENT_BRIDGE_";
  * 兼容读取环境变量：优先读新前缀 AGENT_BRIDGE_*，未配置时回退旧前缀
  * CODEX_IM_*，保证老用户 .env 不破坏、品牌名统一。
  */
-function readCompatEnv(legacyName) {
-  const legacy = String(legacyName || "").trim();
-  if (!legacy.startsWith(LEGACY_ENV_PREFIX)) {
+function readCompatEnv(name) {
+  const raw = String(name || "").trim();
+  let suffix = "";
+  let legacy = raw;
+  let modern = raw;
+  if (raw.startsWith(LEGACY_ENV_PREFIX)) {
+    suffix = raw.slice(LEGACY_ENV_PREFIX.length);
+    modern = `${NEW_ENV_PREFIX}${suffix}`;
+  } else if (raw.startsWith(NEW_ENV_PREFIX)) {
+    suffix = raw.slice(NEW_ENV_PREFIX.length);
+    legacy = `${LEGACY_ENV_PREFIX}${suffix}`;
+  } else {
+    return raw;
+  }
+  if (typeof process.env[modern] === "string" && process.env[modern].trim() !== "") {
+    return modern;
+  }
+  if (typeof process.env[legacy] === "string" && process.env[legacy].trim() !== "") {
     return legacy;
   }
-  const suffix = legacy.slice(LEGACY_ENV_PREFIX.length);
-  const newName = `${NEW_ENV_PREFIX}${suffix}`;
-  if (typeof process.env[newName] === "string" && process.env[newName].trim() !== "") {
-    return newName;
-  }
-  return legacy;
+  return modern;
 }
 
 function readEnv(legacyName) {
@@ -54,6 +64,15 @@ function readCodexProvidersConfig() {
   }
 }
 
+function resolveDefaultSessionsFile(homeDir = os.homedir()) {
+  const nextFile = path.join(homeDir, ".config", "agent-bridge", "sessions.json");
+  const legacyFile = path.join(homeDir, ".codex-im", "sessions.json");
+  if (!fs.existsSync(nextFile) && fs.existsSync(legacyFile)) {
+    return legacyFile;
+  }
+  return nextFile;
+}
+
 function readConfig() {
   const mode = process.argv[2] || "";
   const backend = (readEnv("AGENT_BRIDGE_BACKEND") || "codex").toLowerCase();
@@ -76,12 +95,23 @@ function readConfig() {
     cardActionSenderAllowlist: readListEnv(readCompatEnv("CODEX_IM_CARD_ACTION_SENDER_ALLOWLIST")),
     botOpenId: readEnv("CODEX_IM_BOT_OPEN_ID"),
     adminOpenIds: readListEnv(readCompatEnv("CODEX_IM_ADMIN_OPEN_IDS")),
+    privateAdminOnly: readBooleanEnv("AGENT_BRIDGE_PRIVATE_ADMIN_ONLY", false),
+    privateAdminGroupChats: readListEnv("AGENT_BRIDGE_PRIVATE_ADMIN_GROUP_CHATS"),
+    privateTextHookOpenIds: readListEnv("AGENT_BRIDGE_PRIVATE_TEXT_HOOK_OPEN_IDS"),
     groupMentionOnly: readBooleanEnv(readCompatEnv("CODEX_IM_GROUP_MENTION_ONLY"), true),
     groupMentionExemptChats: readListEnv(readCompatEnv("CODEX_IM_GROUP_MENTION_EXEMPT_CHATS")),
     groupSenderAllowlists: readGroupSenderAllowlists(readEnv("CODEX_IM_GROUP_SENDER_ALLOWLIST")),
     groupDefaultWorkspace: readEnv("CODEX_IM_GROUP_DEFAULT_WORKSPACE"),
     groupAllowedChats: readListEnv(readCompatEnv("AGENT_BRIDGE_GROUP_ALLOWED_CHATS")),
     groupAutoLeave: readBooleanEnv(readCompatEnv("AGENT_BRIDGE_GROUP_AUTO_LEAVE"), true),
+    teamGroupChats: readListEnv("AGENT_BRIDGE_TEAM_GROUP_CHATS"),
+    teamGroupDefaultWorkspace: readEnv("AGENT_BRIDGE_TEAM_GROUP_DEFAULT_WORKSPACE"),
+    teamGroupBotRelay: readBooleanEnv("AGENT_BRIDGE_TEAM_GROUP_BOT_RELAY", false),
+    teamGroupBotOpenIds: readListEnv("AGENT_BRIDGE_TEAM_GROUP_BOT_OPEN_IDS"),
+    teamGroupBotMaxHops: readBoundedIntEnv("AGENT_BRIDGE_TEAM_GROUP_BOT_MAX_HOPS", 3, 1, 10),
+    teamGroupContextDir: readEnv("AGENT_BRIDGE_TEAM_GROUP_CONTEXT_DIR")
+      || path.join(os.homedir(), ".local/state/agent-bridge/team-groups"),
+    externalGroupPlainText: readBooleanEnv("AGENT_BRIDGE_EXTERNAL_GROUP_PLAIN_TEXT", true),
     superAdminOpenIds: readListEnv(readCompatEnv("AGENT_BRIDGE_SUPER_ADMIN_OPEN_IDS")),
     groupMaliciousKeywords: readListEnv(readCompatEnv("AGENT_BRIDGE_GROUP_MALICIOUS_KEYWORDS")),
     groupReplyCooldownMs: readNonNegativeIntEnv(
@@ -120,7 +150,35 @@ function readConfig() {
     },
     defaultWorkspaceId: readEnv("CODEX_IM_DEFAULT_WORKSPACE_ID") || "default",
     feishuStreamingOutput: readBooleanEnv(readCompatEnv("CODEX_IM_FEISHU_STREAMING_OUTPUT"), true),
+    feishuGroupStreamingOutput: readBooleanEnv(
+      readCompatEnv("AGENT_BRIDGE_FEISHU_GROUP_STREAMING_OUTPUT"),
+      false
+    ),
     feishuCardKitStreaming: readBooleanEnv(readCompatEnv("CODEX_IM_FEISHU_CARDKIT_STREAMING"), true),
+    reasoningStreamMaxChars: readBoundedIntEnv(
+      readCompatEnv("AGENT_BRIDGE_REASONING_STREAM_MAX_CHARS"),
+      1200,
+      300,
+      4000
+    ),
+    reasoningStreamMaxLines: readBoundedIntEnv(
+      readCompatEnv("AGENT_BRIDGE_REASONING_STREAM_MAX_LINES"),
+      12,
+      4,
+      30
+    ),
+    reasoningFinalMaxBytes: readBoundedIntEnv(
+      readCompatEnv("AGENT_BRIDGE_REASONING_FINAL_MAX_BYTES"),
+      6144,
+      1024,
+      20000
+    ),
+    finalAnswerFileThresholdBytes: readBoundedIntEnv(
+      readCompatEnv("AGENT_BRIDGE_FINAL_ANSWER_FILE_THRESHOLD_BYTES"),
+      16384,
+      4096,
+      65536
+    ),
     outputVisibleTailPercent: readBoundedIntEnv(
       readCompatEnv("CODEX_IM_OUTPUT_VISIBLE_TAIL_PERCENT"),
       10,
@@ -166,7 +224,7 @@ function readConfig() {
     ),
     proactiveChatId: readEnv("AGENT_BRIDGE_PROACTIVE_CHAT_ID"),
     attachmentsDir: readEnv("CODEX_IM_ATTACHMENTS_DIR")
-      || path.join(os.homedir(), ".codex-feishu-bridge", "attachments"),
+      || path.join(os.homedir(), ".local", "state", "agent-bridge", "attachments"),
     attachmentExportDir: readEnv("CODEX_IM_ATTACHMENT_EXPORT_DIR"),
     maxImageBytes: readPositiveIntEnv(readCompatEnv("CODEX_IM_MAX_IMAGE_BYTES"), 10 * 1024 * 1024),
     maxAttachmentBytes: readPositiveIntEnv(readCompatEnv("CODEX_IM_MAX_ATTACHMENT_BYTES"), 100 * 1024 * 1024),
@@ -175,8 +233,7 @@ function readConfig() {
       ["deepseek", "big-pickle"]
     ),
     imageVisionModel: readEnv("CODEX_IM_IMAGE_VISION_MODEL"),
-    sessionsFile: readEnv("CODEX_IM_SESSIONS_FILE")
-      || path.join(os.homedir(), ".codex-im", "sessions.json"),
+    sessionsFile: readEnv("CODEX_IM_SESSIONS_FILE") || resolveDefaultSessionsFile(),
   };
 }
 

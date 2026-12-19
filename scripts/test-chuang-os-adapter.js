@@ -142,8 +142,10 @@ async function main() {
   const tid = extractThreadId(started);
   assert.equal(tid, "thread-os-1");
 
-  const ack = await client.sendUserMessage({ threadId: tid, text: "ping" });
+  const ack = await client.sendUserMessage({ threadId: tid, text: "ping", accessMode: "bot-relay" });
   assert.equal(ack.result.turn.id, "turn-os-1");
+  const startReq = receivedRequests.find((r) => r.method === "turn/start");
+  assert.equal(startReq?.params?.accessMode, "bot-relay");
 
   await waitFor(() => events.some((e) => e.method === "item/agentMessage/delta"));
   const steerRes = await client.steerTurn({ threadId: tid, expectedTurnId: "turn-os-1", text: "tail note" });

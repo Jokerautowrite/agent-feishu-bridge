@@ -38,8 +38,39 @@ function defaultAgentBridgeEnvPath() {
 }
 
 function ensureDefaultConfigDirectory() {
-  const defaultConfigDir = path.join(os.homedir(), ".codex-im");
+  const defaultConfigDir = path.dirname(defaultAgentBridgeEnvPath());
   fs.mkdirSync(defaultConfigDir, { recursive: true });
+}
+
+function installShutdownHandlers(runtime) {
+  let shuttingDown = false;
+  const handleSignal = (signal) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    console.log(`[codex-im] received ${signal}, shutting down cleanly`);
+    const forceTimer = setTimeout(() => {
+      try {
+        runtime?.flushSessionStore?.();
+      } catch {}
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref?.();
+
+    Promise.resolve()
+      .then(() => (typeof runtime?.stop === "function" ? runtime.stop() : runtime?.flushSessionStore?.()))
+      .catch((error) => {
+        console.warn(`[codex-im] shutdown error: ${error?.message || error}`);
+      })
+      .finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+  };
+
+  process.once("SIGTERM", () => handleSignal("SIGTERM"));
+  process.once("SIGINT", () => handleSignal("SIGINT"));
 }
 
 async function main({ onRuntime } = {}) {
@@ -50,6 +81,9 @@ async function main({ onRuntime } = {}) {
   if (!config.mode || config.mode === "feishu-bot") {
     const runtime = new FeishuBotRuntime(config);
     onRuntime?.(runtime);
+    if (require.main === module) {
+      installShutdownHandlers(runtime);
+    }
     try {
       await runtime.start();
     } catch (error) {
@@ -59,7 +93,7 @@ async function main({ onRuntime } = {}) {
     return;
   }
 
-  console.error("Usage: codex-im [feishu-bot]");
+  console.error("Usage: agent-bridge [feishu-bot]");
   process.exit(1);
 }
 

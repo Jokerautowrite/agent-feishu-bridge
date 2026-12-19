@@ -185,11 +185,13 @@ async function main() {
   await refreshStreamingStatus(runtime, Date.now() + 1000);
   assert.equal(updatedCards.length, 2, "heartbeat refresh must be throttled");
   await refreshStreamingStatus(runtime, Date.now() + 16000);
-  assert.equal(updatedCards.length, 3, "heartbeat should refresh again after 15 seconds");
+  assert.equal(updatedCards.length, 2, "heartbeat must stay throttled within 30 seconds");
+  await refreshStreamingStatus(runtime, Date.now() + 31000);
+  assert.equal(updatedCards.length, 3, "heartbeat should refresh again after 30 seconds");
   assert.equal(runtime.activeTurnLastActivityAtByThreadId.get(threadId), activityBefore,
     "UI heartbeat must never keep a dead backend alive in the watchdog");
   runtime.activeTurnIdByThreadId.delete(threadId);
-  await refreshStreamingStatus(runtime, Date.now() + 40000);
+  await refreshStreamingStatus(runtime, Date.now() + 70000);
   assert.equal(updatedCards.length, 3, "heartbeat must not resurrect a finished task");
   const entry = runtime.replyCardByRunKey.get(runKey);
   const failedCard = buildCardKitFinalCard(runtime, { ...entry, state: "failed" });

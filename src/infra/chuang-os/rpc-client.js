@@ -1,6 +1,7 @@
 "use strict";
 
 const net = require("net");
+const { StringDecoder } = require("string_decoder");
 const os = require("os");
 const { normalizeLogLevel, shouldLogCodexTraffic } = require("../../shared/log-level");
 
@@ -166,8 +167,9 @@ class ChuangOsRpcClient {
         resolve();
       });
 
+      const socketDecoder = new StringDecoder("utf8");
       socket.on("data", (chunk) => {
-        this.buffer += chunk.toString("utf8");
+        this.buffer += socketDecoder.write(chunk);
         let newlineIdx;
         while ((newlineIdx = this.buffer.indexOf("\n")) !== -1) {
           const line = this.buffer.slice(0, newlineIdx).trim();

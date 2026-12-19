@@ -76,7 +76,11 @@ function testSilentEvents() {
 
 async function testExitFlush() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-runtime-resilience-"));
-  const cli = fs.readFileSync(path.join(__dirname, "../bin/codex-im.js"), "utf8");
+  const cli = fs.readFileSync(path.join(__dirname, "../bin/agent-bridge.js"), "utf8");
+  const shim = fs.readFileSync(path.join(__dirname, "../bin/codex-im.js"), "utf8");
+  const requiredModules = [];
+  vm.runInNewContext(shim, { require(id) { requiredModules.push(id); } });
+  assert.deepEqual(requiredModules, ["./agent-bridge"], "bin/codex-im.js must forward to ./agent-bridge");
   for (const event of ["SIGINT", "SIGTERM", "beforeExit", "exit", "uncaughtExceptionMonitor", "unhandledRejection", "startup failure"]) {
     const filePath = path.join(temp, `${event}.json`);
     const sessionStore = new SessionStore({ filePath });

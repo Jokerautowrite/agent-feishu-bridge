@@ -11,6 +11,7 @@ const {
   resolveReplyCardEffort,
   resolveReplyCardModel,
   shouldUseCardKitReply,
+  sliceFixedVisualTail,
   upsertAssistantReplyCard,
 } = require("../src/presentation/card/card-service");
 const { deliverToFeishu, handleCodexMessage } = require("../src/app/codex-event-service");
@@ -450,20 +451,30 @@ async function testCardKitContinuationFailurePreservesFinalCard() {
   const run = createCardRun(runtime, "chunks");
   const text = Array.from({ length: 180 }, (_, i) => `第 ${i + 1} 段：${"这是用来验证分片续发的测试文本。".repeat(4)}`)
     .join("\n\n");
-  let attempts = 0;
+  let continuationCards = 0;
+  const sentFiles = [];
   adapter.sendInteractiveCard = async () => {
-    attempts += 1;
-    if (attempts === 1) throw new Error("synthetic continuation failure");
-    return { data: { message_id: `message-chunk-${attempts}` } };
+    continuationCards += 1;
+    return { data: { message_id: `message-chunk-${continuationCards}` } };
   };
-  await assert.rejects(run.write(text, { state: "completed" }), /synthetic continuation failure/);
-  assert.equal(run.entry.messageId, "message-card-1");
-  assert.equal(run.entry.fallbackUsed, false);
+  runtime.sendFileMessage = async (payload) => {
+    sentFiles.push(payload);
+    if (sentFiles.length === 1) throw new Error("synthetic attachment failure");
+    return { data: { message_id: "message-md-1" } };
+  };
+  const result = await run.write(text, { state: "completed" });
+  assert.deepEqual(result, { providerReceipt: "message-card-1" });
+  assert.equal(continuationCards, 0, "must not send continuation cards for long answers");
+  assert.equal(sentFiles.length, 1, "long answers (>16KB) attempt one native .md attachment");
+  assert.equal(sentFiles[0].fileType, "stream");
+  assert.equal(sentFiles[0].msgType, "file");
+  assert.match(sentFiles[0].fileName, /^reply-.*\.md$/);
+  const uploadedMd = sentFiles[0].fileBuffer.toString("utf8");
+  assert.ok(!uploadedMd.includes("完整内容见下方 .md 附件"), "uploaded .md must not contain card footer notice");
+  assert.ok(uploadedMd.includes("第 1 段：") && uploadedMd.includes("第 180 段："), "uploaded .md must preserve full text");
   assert.equal(runtime.cardKitCircuitOpenUntil, 0);
-  assert.deepEqual(await run.flush(), { providerReceipt: "message-card-1" });
-  assert.equal(calls.length, 1, "retry must not rewrite the acknowledged final card");
-  assert.equal(run.entry, undefined);
-  assert.equal(attempts, 2, "retry sends the failed continuation again");
+  assert.equal(run.entry, undefined, "attachment error must not block final card completion");
+  assert.equal(calls.length, 1, "final card written once");
 }
 
 async function testLateCardKitAcknowledgmentsCannotTouchReplacementRun() {
@@ -589,6 +600,251 @@ function testLongCompletedOutputShowsSemanticConclusion() {
   assert.doesNotMatch(visibleTail, /分析 12/);
 }
 
+async function testLongAnswerBetweenBodyCapAndHighThresholdStillSendsAttachment() {
+  const { runtime } = createCardKitFixture();
+  runtime.config.finalAnswerFileThresholdBytes = 65536;
+  const run = createCardRun(runtime, "gap-20kb");
+  const text = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 段：${"二十千字节边界验证内容。".repeat(4)}`)
+    .join("\n\n");
+  const byteLength = Buffer.byteLength(text, "utf8");
+  assert.ok(byteLength > 16384 && byteLength <= 65536, `fixture must be in (16KB, 64KB], got ${byteLength}`);
+
+  const sentFiles = [];
+  runtime.sendFileMessage = async (payload) => {
+    sentFiles.push(payload);
+    return { data: { message_id: "message-md-gap" } };
+  };
+  await run.write(text, { state: "completed" });
+  assert.equal(sentFiles.length, 1, "truncated answer (20KB <= 65536 threshold) must still send .md attachment");
+  assert.match(sentFiles[0].fileName, /^reply-.*\.md$/);
+  assert.equal(sentFiles[0].fileType, "stream");
+  assert.equal(sentFiles[0].msgType, "file");
+  const uploadedMd = sentFiles[0].fileBuffer.toString("utf8");
+  assert.ok(!uploadedMd.includes("完整内容见下方 .md 附件"));
+  assert.ok(uploadedMd.includes("第 1 段：") && uploadedMd.includes("第 120 段："));
+  assert.equal(run.entry, undefined);
+}
+
+async function testLongAnswerFallbackSendsRemainingChunksWhenAttachmentFailsOrMissing() {
+  const text = Array.from({ length: 260 }, (_, i) => `第 ${i + 1} 段：${"这是用来验证附件失败文本兜底的正文。".repeat(4)}`)
+    .join("\n\n");
+  assert.ok(Buffer.byteLength(text, "utf8") > 32768);
+
+  // Case 1: sendFileMessage throws -> runtime.sendTextMessage fallback (partial failure does not block later chunks)
+  {
+    const { runtime } = createCardKitFixture();
+    const run = createCardRun(runtime, "fallback-throw");
+    const fallbackTexts = [];
+    runtime.sendFileMessage = async () => { throw new Error("synthetic upload error"); };
+    runtime.sendTextMessage = async (payload) => {
+      fallbackTexts.push(payload);
+      if (fallbackTexts.length === 1) throw new Error("synthetic first chunk failure");
+    };
+    const result = await run.write(text, { state: "completed" });
+    assert.deepEqual(result, { providerReceipt: "message-card-1" });
+    assert.ok(fallbackTexts.length >= 2, `expected multi-chunk fallback, got ${fallbackTexts.length}`);
+    assert.ok(fallbackTexts.some((m) => m.text.includes(".md 附件发送失败")), "fallback must explain attachment failure");
+    assert.ok(fallbackTexts.some((m) => m.text.includes("第 260 段：")), "fallback must deliver tail continuation");
+    assert.equal(run.entry, undefined, "partial fallback failure must not abort disposal");
+  }
+
+  // Case 2: sendFileMessage unavailable -> adapter.sendTextMessage fallback
+  {
+    const { runtime, adapter } = createCardKitFixture();
+    const run = createCardRun(runtime, "fallback-missing");
+    const fallbackTexts = [];
+    adapter.sendTextMessage = async (payload) => { fallbackTexts.push(payload); };
+    await run.write(text, { state: "completed" });
+    assert.ok(fallbackTexts.length >= 2, "missing sendFileMessage must trigger adapter text fallback");
+    assert.ok(fallbackTexts.some((m) => m.text.includes("未配置 .md 附件发送")));
+    assert.ok(fallbackTexts.some((m) => m.text.includes("第 260 段：")));
+    assert.equal(run.entry, undefined);
+  }
+}
+
+async function testUntruncatedAnswerAboveThresholdStillSendsAttachment() {
+  const { runtime } = createCardKitFixture();
+  runtime.config.finalAnswerFileThresholdBytes = 4096;
+  const run = createCardRun(runtime, "below-cap-above-threshold");
+  const text = Array.from({ length: 40 }, (_, i) => `条目 ${i + 1}：${"未截断但超过附件阈值的文本。".repeat(3)}`)
+    .join("\n\n");
+  const bytes = Buffer.byteLength(text, "utf8");
+  assert.ok(bytes > 4096 && bytes <= 16384, `expected (4KB, 16KB], got ${bytes}`);
+  const sentFiles = [];
+  runtime.sendFileMessage = async (payload) => {
+    sentFiles.push(payload);
+    return { data: { message_id: "message-md-untruncated" } };
+  };
+  await run.write(text, { state: "completed" });
+  assert.equal(sentFiles.length, 1, "answer exceeding low threshold without truncation must still send .md attachment");
+  assert.match(sentFiles[0].fileName, /^reply-.*\.md$/);
+  const uploadedMd = sentFiles[0].fileBuffer.toString("utf8");
+  assert.equal(uploadedMd, text.trim());
+  assert.ok(!uploadedMd.includes("完整内容见下方 .md 附件"));
+}
+
+function testPrivateProcessDisplayGroupGuard() {
+  const secretTrace = [{ itemId: "r1", summary: "敏感推理片段-XYZ" }];
+  const runtimeWithGetChatType = createRuntime();
+  runtimeWithGetChatType.config.groupCardReasoningMode = "none";
+  runtimeWithGetChatType.getChatType = () => "group";
+  runtimeWithGetChatType.reasoningTraceByRunKey.set("thread-g:turn-g", secretTrace);
+
+  const cardByEntryChatType = buildCardKitFinalCard(runtimeWithGetChatType, {
+    threadId: "thread-g",
+    turnId: "turn-g",
+    chatId: "chat-g",
+    chatType: "group",
+    state: "completed",
+    answerText: "最终答复",
+    processText: "内部思考内容-ABC",
+  });
+  assert.doesNotMatch(collectCardText(cardByEntryChatType.body), /敏感推理片段-XYZ|内部思考内容-ABC/);
+
+  const legacyByEntryChatType = buildLegacyReplyCard(runtimeWithGetChatType, "thread-g:turn-g", {
+    threadId: "thread-g",
+    turnId: "turn-g",
+    chatId: "chat-g",
+    chatType: "group",
+    state: "completed",
+    answerText: "最终答复",
+    processText: "内部思考内容-ABC",
+  });
+  assert.doesNotMatch(collectCardText(legacyByEntryChatType.body), /敏感推理片段-XYZ|内部思考内容-ABC/);
+
+  const cardByGetChatType = buildCardKitFinalCard(runtimeWithGetChatType, {
+    threadId: "thread-g",
+    turnId: "turn-g",
+    chatId: "chat-g",
+    state: "completed",
+    answerText: "最终答复",
+    processText: "内部思考内容-ABC",
+  });
+  assert.doesNotMatch(collectCardText(cardByGetChatType.body), /敏感推理片段-XYZ|内部思考内容-ABC/);
+}
+
+
+function countVisualRowsForTest(text, visualCols = 64) {
+  if (!text) return 0;
+  return text.split("\n").reduce((sum, line) => {
+    if (!line) return sum + 1;
+    let cols = 0;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0);
+      if (/\p{M}|\u200D|\uFE0E|\uFE0F/u.test(ch) || cp <= 0x1f) continue;
+      cols += cp >= 0x1100 && (
+        cp <= 0x115f || (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f)
+        || (cp >= 0x3250 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0xa4c6)
+        || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe30 && cp <= 0xfe6b) || (cp >= 0xff01 && cp <= 0xff60)
+        || (cp >= 0x1f300 && cp <= 0x1faff) || (cp >= 0x20000 && cp <= 0x3fffd)
+      ) ? 2 : 1;
+    }
+    return sum + Math.max(1, Math.ceil(cols / visualCols));
+  }, 0);
+}
+
+function testStreamingReasoningFixedVisualHeightZeroJitter() {
+  const maxLines = 12;
+  const chunks = [
+    "### 第一阶段：排查配置\n",
+    "先读取服务单元和环境变量，确认 5 个桥实例的配置差异。\n\n",
+    "```bash\nsystemctl --user status agent-bridge-codex\n```\n",
+    "- 核对 `task-progress` 面板在私聊下是否启用\n",
+    "- 核对 `append_delta` 增量空白是否完整保留\n\n",
+  ];
+  for (let i = 1; i <= 45; i += 1) {
+    chunks.push(`步骤 ${i}：检查第 ${i} 段推理流式刷新时的视觉高度，混合 ASCII token_${i} 与中文🧪说明。${i % 3 === 0 ? "\n\n" : "\n"}`);
+  }
+  let acc = "";
+  let prevRows = 0;
+  let reachedMax = false;
+  for (let i = 0; i < chunks.length; i += 1) {
+    acc += chunks[i];
+    const frame = sliceFixedVisualTail(acc, { maxLines, maxChars: 1200 });
+    assert.ok(!frame.includes("```"), "streaming reasoning must strip code fences");
+    assert.ok(!/^### /m.test(frame), "streaming reasoning must neutralize headings");
+    assert.ok(!frame.startsWith("\n"), "streaming reasoning must not start with blank line");
+    assert.ok(Buffer.from(frame).toString("utf8") === frame, "valid UTF-8 with no broken surrogates");
+    const rows = countVisualRowsForTest(frame, 64);
+    assert.ok(rows <= maxLines, `frame ${i} exceeded maxLines: ${rows} > ${maxLines}`);
+    if (reachedMax) {
+      assert.equal(rows, maxLines, `frame ${i} jittered after reaching maxLines: ${rows} !== ${maxLines}`);
+    } else {
+      assert.ok(rows >= prevRows, `frame ${i} shrank while growing: ${rows} < ${prevRows}`);
+      if (rows === maxLines) reachedMax = true;
+    }
+    prevRows = rows;
+  }
+  assert.equal(reachedMax, true, "stream must reach locked maxLines");
+}
+
+async function testUnifiedFiveBridgeCardRendering() {
+  for (const backend of ["antigravity", "claude", "codex", "opencode", "chuang-os"]) {
+    const runtime = createRuntime();
+    runtime.backend = backend;
+    runtime.assistantDeltaSeenByRunKey = new Map();
+    runtime.progressRunKeyByThreadId = new Map();
+    runtime.pendingApprovalByThreadId = new Map();
+    runtime.config.reasoningStreamMaxLines = 12;
+    runtime.resolveChatType = () => "p2p";
+    runtime.deliverToFeishu = (event) => deliverToFeishu(runtime, event);
+    runtime.upsertAssistantReplyCard = (params) => upsertAssistantReplyCard(runtime, params);
+    runtime.clearPendingReactionForThread = async () => {};
+    runtime.disposeReplyRunState = () => {};
+    runtime.requireFeishuAdapter = () => ({
+      async createCardEntity() { return "card-" + backend; },
+      async sendCardByCardId() { return { data: { message_id: "msg-" + backend } }; },
+      async setCardStreamingMode() {},
+      async updateCardKitCard() {},
+      async streamCardContent() {},
+    });
+    const threadId = "t-" + backend;
+    const turnId = "u-" + backend;
+    const chatId = "c-" + backend;
+    runtime.pendingChatContextByThreadId.set(threadId, { chatId, chatType: "p2p" });
+    handleCodexMessage(runtime, { method: "turn/started", params: { threadId, turnId } });
+    handleCodexMessage(runtime, {
+      method: "item/started",
+      params: { threadId, turnId, item: { id: "tool-1", type: "mcpToolCall", name: "read_file", status: "started" } },
+    });
+    handleCodexMessage(runtime, {
+      method: "item/completed",
+      params: { threadId, turnId, item: { id: "tool-1", type: "mcpToolCall", name: "read_file", status: "completed" } },
+    });
+    handleCodexMessage(runtime, {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 2000, outputTokens: 300, totalTokens: 12300 },
+          modelContextWindow: 1000000,
+          turnCache: { inputTokens: 12000, cachedInputTokens: 9600 },
+        },
+      },
+    });
+    handleCodexMessage(runtime, { method: "item/agentMessage/delta", params: { threadId, turnId, delta: "1. 算式：" } });
+    handleCodexMessage(runtime, { method: "item/agentMessage/delta", params: { threadId, turnId, delta: " 17 × " } });
+    handleCodexMessage(runtime, { method: "item/agentMessage/delta", params: { threadId, turnId, delta: "23 = 391\n2. 文件 [demo.txt](file:///tmp/demo.txt)" } });
+    await new Promise((r) => setTimeout(r, 30));
+    const runKey = `${threadId}:${turnId}`;
+    const entry = runtime.replyCardByRunKey.get(runKey);
+    assert.ok(entry, `${backend} must create reply card entry`);
+    if (backend !== "codex") {
+      assert.equal(entry.answerText, "1. 算式： 17 × 23 = 391\n2. 文件 [demo.txt](file:///tmp/demo.txt)");
+    }
+    const finalCard = buildCardKitFinalCard(runtime, { ...entry, state: "completed" }, null, runKey);
+    const progressPanel = finalCard.body.elements.find((el) => el.tag === "collapsible_panel" && el.border?.color === "cus-panel-green");
+    assert.ok(progressPanel && /任务进展/.test(progressPanel.header?.title?.content || ""), `${backend} must render 任务进展 green panel`);
+    const allText = collectCardText(finalCard.body);
+    assert.match(allText, /查看文件/, `${backend} must translate read_file label`);
+    assert.match(allText, /📝 上下文/, `${backend} must render context progress bar`);
+    assert.match(allText, /缓存命中 80%/, `${backend} must render cache hit rate`);
+    assert.ok(allText.includes("`demo.txt`") && !allText.includes("file:///"), `${backend} must degrade file:/// link`);
+  }
+}
+
 (async () => {
   await testCompletedSnapshotPromotesPreviousTextToProcessPanel();
   await testReplyCardsUseCapturedRequestModel();
@@ -600,10 +856,16 @@ function testLongCompletedOutputShowsSemanticConclusion() {
   await testCardKitTimeoutIsLocalAndReplacesExpiredEntity();
   await testCardKitAgedCutoverAndTerminalRace();
   await testCardKitContinuationFailurePreservesFinalCard();
+  await testLongAnswerBetweenBodyCapAndHighThresholdStillSendsAttachment();
+  await testLongAnswerFallbackSendsRemainingChunksWhenAttachmentFailsOrMissing();
+  await testUntruncatedAnswerAboveThresholdStillSendsAttachment();
+  testPrivateProcessDisplayGroupGuard();
   await testLateCardKitAcknowledgmentsCannotTouchReplacementRun();
   await testContextFooterWarnings();
   testLongCompletedOutputUsesConfiguredFallbackPercent();
   testLongCompletedOutputShowsSemanticConclusion();
+  testStreamingReasoningFixedVisualHeightZeroJitter();
+  await testUnifiedFiveBridgeCardRendering();
   console.log("card reply content fixtures ok");
 })().catch((error) => {
   console.error(error);

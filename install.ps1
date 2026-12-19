@@ -49,8 +49,10 @@ function Quote-Env([string]$Value) {
 $Git = Require-Command 'git.exe'
 $Node = Require-Command 'node.exe'
 $Npm = Require-Command 'npm.cmd'
-$NodeMajor = [int](& $Node -p "Number(process.versions.node.split('.')[0])")
-if ($NodeMajor -lt 18) { throw "Node.js 18 or newer is required: $(& $Node --version)" }
+$NodeParts = (& $Node -p "process.versions.node").Split('.')
+$NodeMajor = [int]$NodeParts[0]
+$NodeMinor = [int]$NodeParts[1]
+if ($NodeMajor -lt 22 -or ($NodeMajor -eq 22 -and $NodeMinor -lt 5)) { throw "Node.js 22.5.0 or newer is required: $(& $Node --version)" }
 
 New-Item -ItemType Directory -Force -Path $BaseDir, $DataDir, $LogDir | Out-Null
 if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
@@ -70,19 +72,17 @@ if ($LASTEXITCODE -ne 0) { throw 'npm dependency installation failed.' }
 
 $AppId = if ($env:FEISHU_APP_ID) { $env:FEISHU_APP_ID } else { Read-Value 'Feishu App ID' (Read-ExistingEnv 'FEISHU_APP_ID') }
 $AppSecret = Read-SecretValue (Read-ExistingEnv 'FEISHU_APP_SECRET')
-$Backend = if ($env:AGENT_BRIDGE_BACKEND) { $env:AGENT_BRIDGE_BACKEND } else { Read-Value 'Agent backend (codex/opencode/claude/chuang/openclaw/hermes/grok/gemini)' ((Read-ExistingEnv 'AGENT_BRIDGE_BACKEND') -replace '^$','codex') }
+$Backend = if ($env:AGENT_BRIDGE_BACKEND) { $env:AGENT_BRIDGE_BACKEND } else { Read-Value 'Agent backend (codex/opencode/claude/chuang/chuang-os/gemini/antigravity)' ((Read-ExistingEnv 'AGENT_BRIDGE_BACKEND') -replace '^$','codex') }
 $ProjectsRoot = if ($env:AGENT_BRIDGE_PROJECTS_ROOT) { $env:AGENT_BRIDGE_PROJECTS_ROOT } else { Read-Value 'Projects root' ((Read-ExistingEnv 'AGENT_BRIDGE_PROJECTS_ROOT') -replace '^$',(Join-Path $HOME 'projects')) }
 
 if (-not $AppId -or -not $AppSecret) { throw 'Feishu App ID and App Secret are required.' }
-if ($Backend -notin @('codex','opencode','claude','chuang','openclaw','hermes','grok','gemini')) { throw "Unsupported backend: $Backend" }
+if ($Backend -notin @('codex','opencode','claude','chuang','chuang-os','gemini','antigravity')) { throw "Unsupported backend: $Backend" }
 $BackendCommand = switch ($Backend) {
   'codex' { 'codex.exe' }
   'opencode' { 'opencode.exe' }
   'claude' { 'claude.exe' }
-  'openclaw' { 'openclaw' }
-  'hermes' { 'hermes' }
-  'grok' { 'grok.exe' }
   'gemini' { 'gemini' }
+  'antigravity' { 'agy' }
   default { $null }
 }
 $ResolvedBackendCommand = if ($env:AGENT_BRIDGE_CODEX_COMMAND) { $env:AGENT_BRIDGE_CODEX_COMMAND } else { Read-ExistingEnv 'AGENT_BRIDGE_CODEX_COMMAND' }
@@ -127,7 +127,7 @@ $envLines = @($preservedLines) + @(
 [IO.File]::WriteAllText($EnvFile, ($envLines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 & icacls.exe $EnvFile /inheritance:r /grant:r "${env:USERNAME}:(R,W)" | Out-Null
 
-$Entry = Join-Path $InstallDir 'bin\codex-im.js'
+$Entry = Join-Path $InstallDir 'bin\agent-bridge.js'
 $stdout = Join-Path $LogDir 'bridge.log'
 $stderr = Join-Path $LogDir 'bridge-error.log'
 $launcherContent = @"

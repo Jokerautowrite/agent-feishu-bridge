@@ -78,9 +78,10 @@ function checkGroupMessageSecurity(text, keywords) {
   if (!content) {
     return { blocked: false };
   }
+  const normalizedContent = content.toLowerCase();
   const patterns = buildKeywordPatterns(keywords);
   for (const keyword of patterns) {
-    if (content.includes(keyword)) {
+    if (normalizedContent.includes(keyword.toLowerCase())) {
       return {
         blocked: true,
         kind: isSensitiveOpKeyword(keyword) ? "sensitive-op" : "block-all",
@@ -92,6 +93,7 @@ function checkGroupMessageSecurity(text, keywords) {
 }
 
 function isSensitiveOpKeyword(keyword) {
+  const normalized = String(keyword || "").toLowerCase();
   return [
     "删除文件",
     "删除目录",
@@ -117,7 +119,7 @@ function isSensitiveOpKeyword(keyword) {
     "truncate",
     "git reset --hard",
     "git clean",
-  ].includes(keyword);
+  ].some((item) => item.toLowerCase() === normalized);
 }
 
 /**
@@ -137,10 +139,10 @@ function isSensitiveOpKeyword(keyword) {
  *
  * 返回 { score, level, factors, blocked, kind, keyword }
  */
-function assessGroupRisk({ text, hour, recentCount } = {}) {
+function assessGroupRisk({ text, hour, recentCount, keywords } = {}) {
   const factors = [];
   let score = 0;
-  const security = checkGroupMessageSecurity(text);
+  const security = checkGroupMessageSecurity(text, keywords);
 
   if (security.blocked) {
     if (security.kind === "block-all") {

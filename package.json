@@ -17,9 +17,6 @@
     "codex",
     "claude",
     "opencode",
-    "openclaw",
-    "hermes-agent",
-    "grok",
     "gemini-cli",
     "agent",
     "feishu",
@@ -40,19 +37,23 @@
     ".env.example"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22.5.0"
   },
   "bin": {
+    "agent-bridge": "./bin/agent-bridge.js",
     "codex-im": "./bin/codex-im.js"
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "feishu-bot": "node ./bin/codex-im.js",
+    "feishu-bot": "node ./bin/agent-bridge.js",
     "check": "node ./scripts/check-js-syntax.js",
     "test:markdown": "node ./scripts/test-assistant-markdown.js",
     "test:card-content": "node ./scripts/test-card-reply-content.js",
+    "test:card-markdown-table": "node ./scripts/test-card-markdown-table.js",
+    "test:feishu-docx-export": "node ./scripts/test-feishu-docx-export.js",
+    "test:card-polish": "node ./scripts/test-card-polish.js",
     "test:log-level": "node ./scripts/test-log-level.js",
     "test:delivery-receipts": "node ./scripts/test-delivery-receipt-hook.js",
     "test:proactive-outbox": "node ./scripts/test-proactive-outbox.js",
@@ -77,13 +78,11 @@
     "test:chuang-os-adapter": "node ./scripts/test-chuang-os-adapter.js",
     "test:codex-model-prefix": "node ./scripts/test-codex-model-prefix.js",
     "test:bridge-message-context": "node ./scripts/test-bridge-message-context.js",
-    "test:openclaw-adapter": "node ./scripts/test-openclaw-adapter.js",
-    "test:hermes-adapter": "node ./scripts/test-hermes-adapter.js",
-    "test:grok-adapter": "node ./scripts/test-grok-adapter.js",
     "test:claude-adapter": "node ./scripts/test-claude-adapter.js",
     "test:opencode-model-routing": "node ./scripts/test-opencode-model-routing.js",
     "test:server-hardening": "node ./scripts/test-attachment-security.js && node ./scripts/test-session-store.js && node ./scripts/test-log-redaction.js && node ./scripts/test-runtime-config.js",
     "test:groups": "npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz",
+    "test:antigravity-adapter": "node ./scripts/test-antigravity-adapter.js",
     "test:gemini-adapter": "node ./scripts/test-gemini-adapter.js",
     "test:opencode-steer-failure": "node ./scripts/test-opencode-steer-failure.js",
     "test:card-authz": "node ./scripts/test-card-authz.js",
@@ -94,9 +93,10 @@
     "test:group-authz": "node ./scripts/test-group-authz.js",
     "privacy:scan": "node ./scripts/privacy-scan.js",
     "pack:dry-run": "npm pack --dry-run",
-    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:model-policy && node scripts/test-direct-models.js && npm run test:markdown && npm run test:card-content && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:runtime-resilience && npm run test:session-store-flush && npm run test:feishu-client-retry && npm run test:codex-context-progress && npm run test:chuang-progress-reasoning && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:openclaw-adapter && npm run test:hermes-adapter && npm run test:grok-adapter && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
+    "check:release": "npm run check && npm run test:thread-windows && npm run test:new-thread-isolation && npm run test:model-catalog && npm run test:model-policy && node scripts/test-direct-models.js && npm run test:markdown && npm run test:card-content && npm run test:card-markdown-table && npm run test:feishu-docx-export && npm run test:card-polish && npm run test:log-level && npm run test:delivery-receipts && npm run test:inbound-handler && npm run test:feishu-connection-lifecycle && npm run test:runtime-resilience && npm run test:session-store-flush && npm run test:feishu-client-retry && npm run test:codex-context-progress && npm run test:chuang-progress-reasoning && npm run test:codex-transport-failure && npm run test:stale-turn-watchdog && npm run test:active-turn-steer && npm run test:media && npm run test:directives && npm run test:command-docs && npm run test:backend-registry && npm run test:codex-model-prefix && npm run test:bridge-message-context && npm run test:claude-adapter && npm run test:opencode-model-routing && npm run test:gemini-adapter && npm run test:antigravity-adapter && npm run test:group-service && npm run test:group-identity && npm run test:group-admin && npm run test:group-authz && npm run test:card-authz && npm run test:approval-resolution && npm run test:stop-card-action && npm run test:server-hardening && npm run test:groups && npm run test:proactive-outbox && npm run test:chuang-os-adapter && npm run test:codex-provider-router && node scripts/test-team-group.js && node scripts/test-inbound-message-dedup.js && node scripts/test-terminal-reply-recovery.js && npm run test:refactor-contracts && npm run privacy:scan && npm audit --omit=dev && npm run pack:dry-run",
     "test:approval-resolution": "node ./scripts/test-approval-resolution.js && node ./scripts/test-interactions.js && node ./scripts/test-private-task-cards.js && node ./scripts/test-opencode-task-cards.js && node ./scripts/test-opencode-steer-failure.js",
-    "test:codex-provider-router": "node ./scripts/test-codex-provider-router.js"
+    "test:codex-provider-router": "node ./scripts/test-codex-provider-router.js",
+    "test:refactor-contracts": "node ./scripts/test-refactor-contracts.js"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.73.0",

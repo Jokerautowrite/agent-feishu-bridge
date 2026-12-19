@@ -261,7 +261,16 @@ class CodexProviderRouter {
   async sendResponse(id, result) {
     const provider = this.requestProvider.get(String(id)) || this.defaultProvider;
     const client = await this.ensureClient(provider);
-    return client.sendResponse(id, result);
+    const out = await client.sendResponse(id, result);
+    this.requestProvider.delete(String(id));
+    return out;
+  }
+
+  killAll() {
+    for (const client of this.clients.values()) {
+      try { client?.killAll?.(); } catch {}
+    }
+    this.clients.clear();
   }
 
   async listThreads(params) {

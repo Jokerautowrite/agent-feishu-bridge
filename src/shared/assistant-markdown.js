@@ -1,6 +1,7 @@
 const ASSISTANT_REPLY_MAX_BYTES = 24 * 1024;
 const DANGEROUS_HTML_TAG_RE = /<\/?(script|style|iframe|object|embed|meta|link)[^>]*>/gi;
 const DANGEROUS_LINK_RE = /(\]\()\s*(javascript:|data:text\/html)[^)]+(\))/gi;
+const LOCAL_FILE_LINK_RE = /\[([^\]\n]+)\]\(\s*file:\/\/[^)\s]+\s*\)/gi;
 const THINK_TAG_RE = /<\/?think>/gi;
 
 function sanitizeAssistantMarkdown(text, options = {}) {
@@ -11,6 +12,11 @@ function sanitizeAssistantMarkdown(text, options = {}) {
     .replace(THINK_TAG_RE, "")
     .replace(DANGEROUS_HTML_TAG_RE, "")
     .replace(DANGEROUS_LINK_RE, "$1about:blank$3")
+    .replace(LOCAL_FILE_LINK_RE, (_, label) => {
+      const clean = String(label || "").trim();
+      if (!clean) return "";
+      return /^`.*`$/.test(clean) ? clean : "`" + clean + "`";
+    })
     .replace(/\n{4,}/g, "\n\n\n");
 
   if (!preserveHeadings) {

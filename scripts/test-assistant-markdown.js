@@ -72,5 +72,15 @@ function testCardKitSpacingKeepsCodeAndTablesIntact() {
 testThinkTagsAreRemoved();
 testFinalAnswerCanBeSeparatedWithGenericMarker();
 testCardKitSpacingForListsAndHeadings();
+function testLocalFileLinksDegradeToInlineCode() {
+  const input = "检查 [deep.txt](file:///tmp/deep.txt) 和 [`a.js`](file:///work/a.js)，参考 [官网](https://example.com/doc)。";
+  const output = formatCardKitAssistantMarkdown(input);
+  assert.ok(output.includes("`deep.txt`"), output);
+  assert.ok(output.includes("`a.js`"), output);
+  assert.ok(!output.includes("file:///"), output);
+  assert.ok(output.includes("[官网](https://example.com/doc)"), output);
+}
+
 testCardKitSpacingKeepsCodeAndTablesIntact();
+testLocalFileLinksDegradeToInlineCode();
 console.log("assistant markdown fixtures ok");

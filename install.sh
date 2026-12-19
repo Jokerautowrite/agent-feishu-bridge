@@ -85,8 +85,13 @@ need git
 need node
 need npm
 
-NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
-[[ "$NODE_MAJOR" -ge 18 ]] || fail "Node.js 18 or newer is required (found $(node --version))."
+NODE_VERSION="$(node -p 'process.versions.node')"
+NODE_MAJOR="${NODE_VERSION%%.*}"
+NODE_REST="${NODE_VERSION#*.}"
+NODE_MINOR="${NODE_REST%%.*}"
+if (( NODE_MAJOR < 22 || (NODE_MAJOR == 22 && NODE_MINOR < 5) )); then
+  fail "Node.js 22.5.0 or newer is required (found v${NODE_VERSION})."
+fi
 
 say "Installing agent-feishu-bridge"
 mkdir -p "$CONFIG_HOME" "$DATA_HOME" "$LOG_DIR"
@@ -113,12 +118,12 @@ APP_SECRET="${FEISHU_APP_SECRET:-$EXISTING_APP_SECRET}"
 if [[ -z "$APP_SECRET" ]]; then
   APP_SECRET="$(prompt_secret 'Feishu App Secret')"
 fi
-BACKEND="${AGENT_BRIDGE_BACKEND:-$(prompt 'Agent backend (codex/opencode/claude/chuang/openclaw/hermes/grok/gemini)' "${EXISTING_BACKEND:-codex}")}"
+BACKEND="${AGENT_BRIDGE_BACKEND:-$(prompt 'Agent backend (codex/opencode/claude/chuang/chuang-os/gemini/antigravity)' "${EXISTING_BACKEND:-codex}")}"
 PROJECTS_ROOT="${AGENT_BRIDGE_PROJECTS_ROOT:-$(prompt 'Projects root' "${EXISTING_PROJECTS_ROOT:-$HOME/projects}")}"
 
 [[ -n "$APP_ID" ]] || fail "Feishu App ID is required."
 [[ -n "$APP_SECRET" ]] || fail "Feishu App Secret is required."
-case "$BACKEND" in codex|opencode|claude|chuang|openclaw|hermes|grok|gemini) ;; *) fail "Unsupported backend: $BACKEND" ;; esac
+case "$BACKEND" in codex|opencode|claude|chuang|chuang-os|gemini|antigravity) ;; *) fail "Unsupported backend: $BACKEND" ;; esac
 
 AGENT_COMMAND="${AGENT_BRIDGE_CODEX_COMMAND:-$(read_env_value AGENT_BRIDGE_CODEX_COMMAND)}"
 case "$BACKEND" in
@@ -128,9 +133,7 @@ case "$BACKEND" in
     ;;
   opencode) command -v opencode >/dev/null 2>&1 || fail "OpenCode was not found. Install it and start 'opencode serve' first." ;;
   claude) command -v claude >/dev/null 2>&1 || fail "Claude Code was not found. Install/login Claude Code, then rerun." ;;
-  openclaw) command -v openclaw >/dev/null 2>&1 || fail "OpenClaw was not found. Install/login OpenClaw, then rerun." ;;
-  hermes) command -v hermes >/dev/null 2>&1 || fail "Hermes Agent was not found. Install/login Hermes, then rerun." ;;
-  grok) command -v grok >/dev/null 2>&1 || fail "Grok CLI was not found. Install/login Grok, then rerun." ;;
+  antigravity) command -v agy >/dev/null 2>&1 || fail "Antigravity CLI (agy) was not found." ;;
   gemini) command -v gemini >/dev/null 2>&1 || fail "Gemini CLI was not found. Install/login Gemini CLI, then rerun." ;;
 esac
 
@@ -141,7 +144,7 @@ mkdir -p "$ATTACHMENTS_DIR"
 write_env_file
 
 NODE_BIN="$(command -v node)"
-ENTRY="$INSTALL_DIR/bin/codex-im.js"
+ENTRY="$INSTALL_DIR/bin/agent-bridge.js"
 
 install_linux_service() {
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"

@@ -17,10 +17,8 @@ const expectedBackends = [
   "opencode",
   "claude",
   "chuang", "chuang-os",
-  "openclaw",
-  "hermes",
-  "grok",
   "gemini",
+  "antigravity",
 ];
 
 assert.deepStrictEqual(listSupportedBackends(), expectedBackends);

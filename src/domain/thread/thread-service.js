@@ -59,6 +59,33 @@ async function resolveWorkspaceThreadState(runtime, {
   return { threads, threadId: "", selectedThreadId: "" };
 }
 
+const MAX_LAST_USER_PROMPT_ENTRIES = 128;
+
+function recordLastUserPrompt(runtime, threadId, normalized) {
+  const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  const text = typeof normalized?.text === "string" ? normalized.text : "";
+  if (!runtime || !cleanThreadId || !text.trim()) {
+    return;
+  }
+  if (!(runtime.lastUserPromptByThreadId instanceof Map)) {
+    runtime.lastUserPromptByThreadId = new Map();
+  }
+  const map = runtime.lastUserPromptByThreadId;
+  map.delete(cleanThreadId);
+  map.set(cleanThreadId, {
+    text,
+    chatId: typeof normalized?.chatId === "string" ? normalized.chatId : "",
+    updatedAt: Date.now(),
+  });
+  while (map.size > MAX_LAST_USER_PROMPT_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    map.delete(oldestKey);
+  }
+}
+
 async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, normalized, threadId }) {
   const codexParams = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
 
@@ -78,6 +105,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    recordLastUserPrompt(runtime, createdThreadId, normalized);
     runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     runtime.setThreadBindingKey(createdThreadId, bindingKey);
     runtime.setThreadWorkspaceRoot(createdThreadId, workspaceRoot);
@@ -95,6 +123,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    recordLastUserPrompt(runtime, threadId, normalized);
     runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     console.log(`[codex-im] turn/start ok workspace=${workspaceRoot} thread=${threadId}`);
     runtime.setThreadBindingKey(threadId, bindingKey);
@@ -123,6 +152,7 @@ async function ensureThreadAndSendMessage(runtime, { bindingKey, workspaceRoot, 
       accessMode: resolveTurnAccessMode(normalized, runtime.config.defaultCodexAccessMode),
       workspaceRoot,
     });
+    recordLastUserPrompt(runtime, recreatedThreadId, normalized);
     runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
     runtime.setThreadBindingKey(recreatedThreadId, bindingKey);
     runtime.setThreadWorkspaceRoot(recreatedThreadId, workspaceRoot);
@@ -209,7 +239,11 @@ async function handleNewCommand(runtime, normalized) {
       ? runtime.resolveChatType(normalized.chatId)
       : "");
   if (!workspaceRoot && chatType === "group") {
-    const groupWorkspace = String(runtime.config?.groupDefaultWorkspace || "").trim();
+    const teamGroup = require("../group/team-group");
+    const isTeam = teamGroup.isTeamGroup(runtime.config, normalized.chatId);
+    const groupWorkspace = String(
+      (isTeam && runtime.config?.teamGroupDefaultWorkspace) || runtime.config?.groupDefaultWorkspace || ""
+    ).trim();
     if (groupWorkspace && isWorkspaceAllowed(groupWorkspace, runtime.config.workspaceAllowlist)) {
       workspaceRoot = groupWorkspace;
     }
@@ -442,8 +476,13 @@ const GROUP_HARD_GUARD = [
  * - 私聊维持配置。
  */
 function resolveTurnAccessMode(normalized, configuredAccessMode) {
-  if (normalized?.chatType === "group" && normalized?.isGroupAdmin !== true) {
-    return "group-readonly";
+  if (normalized?.chatType === "group") {
+    if (normalized?.isTeamBotRelay === true) {
+      return "bot-relay";
+    }
+    if (normalized?.isGroupAdmin !== true) {
+      return "group-readonly";
+    }
   }
   return configuredAccessMode;
 }

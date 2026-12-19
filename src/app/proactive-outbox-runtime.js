@@ -2,6 +2,9 @@ const fs = require("fs");
 const path = require("path");
 const { normalizeWorkspacePath } = require("../shared/workspace-paths");
 
+const activeOutboxDirs = new Set();
+const sentOutboxFiles = new Set();
+
 async function pollProactiveOutboxOnce({
   dir,
   feishuAdapter,
@@ -13,73 +16,84 @@ async function pollProactiveOutboxOnce({
   if (!outboxDir) {
     return { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
   }
-
-  let fileNames;
-  try {
-    fileNames = fs.readdirSync(outboxDir)
-      .filter((name) => name.endsWith(".json"))
-      .sort();
-  } catch (error) {
-    if (error.code === "ENOENT") {
-      return { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
-    }
-    throw error;
+  const lockKey = path.resolve(outboxDir);
+  if (activeOutboxDirs.has(lockKey)) {
+    return { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
   }
+  activeOutboxDirs.add(lockKey);
 
-  const bindings = typeof sessionStore?.listBindings === "function"
-    ? sessionStore.listBindings()
-    : [];
-  const report = { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
-
-  for (const fileName of fileNames) {
-    report.scanned += 1;
-    const fullPath = path.join(outboxDir, fileName);
-    let entry;
+  try {
+    let fileNames;
     try {
-      if (!fs.statSync(fullPath).isFile()) {
+      fileNames = fs.readdirSync(outboxDir)
+        .filter((name) => name.endsWith(".json"))
+        .sort();
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        return { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
+      }
+      throw error;
+    }
+
+    const bindings = typeof sessionStore?.listBindings === "function"
+      ? sessionStore.listBindings()
+      : [];
+    const report = { scanned: 0, sent: 0, archived: 0, skipped: 0, failed: 0 };
+
+    for (const fileName of fileNames) {
+      report.scanned += 1;
+      const fullPath = path.join(outboxDir, fileName);
+      let entry;
+      try {
+        if (!fs.statSync(fullPath).isFile()) {
+          continue;
+        }
+        entry = JSON.parse(fs.readFileSync(fullPath, "utf8"));
+      } catch {
+        report.skipped += 1;
         continue;
       }
-      entry = JSON.parse(fs.readFileSync(fullPath, "utf8"));
-    } catch {
-      report.skipped += 1;
-      continue;
-    }
-    if (!entry || typeof entry.text !== "string" || !entry.text.trim()) {
-      report.skipped += 1;
-      continue;
-    }
+      if (!entry || typeof entry.text !== "string" || !entry.text.trim()) {
+        report.skipped += 1;
+        continue;
+      }
 
-    const chatId = resolveProactiveChatId({ entry, bindings, explicitChatId });
-    if (!chatId) {
-      report.skipped += 1;
-      continue;
-    }
+      const chatId = resolveProactiveChatId({ entry, bindings, explicitChatId });
+      if (!chatId) {
+        report.skipped += 1;
+        continue;
+      }
 
-    if (!dryRun) {
+      if (!dryRun && !sentOutboxFiles.has(fullPath)) {
+        try {
+          await feishuAdapter.sendResourceMessage({
+            chatId,
+            replyToMessageId: "",
+            replyInThread: false,
+            msgType: "text",
+            content: JSON.stringify({ text: entry.text }),
+          });
+          sentOutboxFiles.add(fullPath);
+          report.sent += 1;
+        } catch {
+          report.failed += 1;
+          continue;
+        }
+      }
+
       try {
-        await feishuAdapter.sendResourceMessage({
-          chatId,
-          replyToMessageId: "",
-          replyInThread: false,
-          msgType: "text",
-          content: JSON.stringify({ text: entry.text }),
-        });
-        report.sent += 1;
+        archiveProactiveEntry(fullPath);
+        sentOutboxFiles.delete(fullPath);
+        report.archived += 1;
       } catch {
         report.failed += 1;
-        continue;
       }
     }
 
-    try {
-      archiveProactiveEntry(fullPath);
-      report.archived += 1;
-    } catch {
-      report.failed += 1;
-    }
+    return report;
+  } finally {
+    activeOutboxDirs.delete(lockKey);
   }
-
-  return report;
 }
 
 function resolveProactiveChatId({ entry, bindings, explicitChatId = "" }) {

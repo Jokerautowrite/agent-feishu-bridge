@@ -28,6 +28,12 @@ const PANEL_ACTION_CONFIG = Object.freeze({
     feedback: "正在执行快捷指令...",
     missingValueText: "未读取到指令选择值，请重新选择。",
   }),
+  export_docx: Object.freeze({
+    feedback: "正在导出到飞书云文档...",
+  }),
+  retry_last: Object.freeze({
+    feedback: "正在重新发送上一条指令...",
+  }),
 });
 
 const THREAD_ACTION_CONFIG = Object.freeze({

@@ -22,7 +22,6 @@ const SAFE_TEXT_EXTENSIONS = new Set([
   ".conf",
   ".csv",
   ".css",
-  ".env",
   ".html",
   ".ini",
   ".js",

@@ -24,7 +24,8 @@ function policyCatalog(store, config) {
 
 // A backend may omit the gateway namespace, but never match a bare model
 // across providers. An exact route always wins over an unprefixed route.
-function gatewayEfforts(data, backendModels, prefix) {
+function gatewayEfforts(data, backendModels, prefix, defaultEfforts = []) {
+  const fallbackLevels = normalizeReasoningEfforts(defaultEfforts);
   const routes = new Map();
   for (const item of backendModels) {
     for (const key of [item?.id, item?.model]) {
@@ -36,12 +37,20 @@ function gatewayEfforts(data, backendModels, prefix) {
     const local = route.startsWith(`${prefix}/`) ? route.slice(prefix.length + 1) : "";
     const match = routes.get(route) || (local.includes("/") && routes.get(local));
     const levels = normalizeReasoningEfforts(reasoningLevels(match));
-    if (!levels.length || (match.effortsInferred && entry.supportedReasoningEfforts?.length)) return entry;
-    return {
-      ...entry,
-      supportedReasoningEfforts: levels,
-      defaultReasoningEffort: match.defaultReasoningEffort || match.default_reasoning_effort || entry.defaultReasoningEffort,
-    };
+    if (levels.length && !(match.effortsInferred && entry.supportedReasoningEfforts?.length)) {
+      return {
+        ...entry,
+        supportedReasoningEfforts: levels,
+        defaultReasoningEffort: match.defaultReasoningEffort || match.default_reasoning_effort || entry.defaultReasoningEffort,
+      };
+    }
+    if (!entry.supportedReasoningEfforts?.length && fallbackLevels.length) {
+      return {
+        ...entry,
+        supportedReasoningEfforts: [...fallbackLevels],
+      };
+    }
+    return entry;
   });
 }
 
@@ -62,13 +71,16 @@ function restrictModels(client, config, store) {
         try {
           const backendResp = await listBackendModels();
           const backendModels = backendResp?.result?.data || backendResp?.data || [];
-          const merged = gatewayEfforts(data, backendModels, prefix);
+          const merged = gatewayEfforts(data, backendModels, prefix, client.defaultSupportedReasoningEfforts);
           return { result: { data: merged }, data: merged };
         } catch (error) {
           console.warn(`[agent-bridge] backend model variant merge skipped: ${error.message}`);
         }
       }
-      return { result: { data }, data };
+      const fallbackData = client.defaultSupportedReasoningEfforts?.length
+        ? gatewayEfforts(data, [], prefix, client.defaultSupportedReasoningEfforts)
+        : data;
+      return { result: { data: fallbackData }, data: fallbackData };
     };
   } else if (!config.allowedModels?.length) return;
   const allowed = new Set(config.allowedModels);

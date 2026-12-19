@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const teamGroup = require("../group/team-group");
 const {
   isAbsoluteWorkspacePath,
   isWorkspaceAllowed,
@@ -82,7 +83,12 @@ async function resolveWorkspaceContext(
     // 群聊不强制绑定业务项目：用统一的群聊工作区 + AGENTS.md 约束行为，
     // 避免在群里发绑定卡片（防刷屏、防他人抢占绑定）。
     if (normalized.chatType === "group") {
-      const groupWorkspace = String(runtime.config?.groupDefaultWorkspace || "").trim();
+      const isTeam = teamGroup.isTeamGroup(runtime.config, normalized.chatId);
+      const groupWorkspace = String(
+        (isTeam && runtime.config?.teamGroupDefaultWorkspace)
+        || runtime.config?.groupDefaultWorkspace
+        || ""
+      ).trim();
       if (groupWorkspace && isWorkspaceAllowed(groupWorkspace, runtime.config.workspaceAllowlist)) {
         return { bindingKey, workspaceRoot: groupWorkspace, replyTarget };
       }
@@ -140,6 +146,18 @@ async function handleBindCommand(runtime, normalized) {
     });
     return;
   }
+  const fs = require("fs");
+  try {
+    const resolvedReal = fs.realpathSync(workspaceRoot);
+    if (!isWorkspaceAllowed(resolvedReal, runtime.config.workspaceAllowlist)) {
+      await runtime.sendInfoCardMessage({
+        chatId: normalized.chatId,
+        replyToMessageId: normalized.messageId,
+        text: "该项目的真实路径不在允许绑定的白名单中。",
+      });
+      return;
+    }
+  } catch {}
 
   const workspaceStats = await runtime.resolveWorkspaceStats(workspaceRoot);
   if (!workspaceStats.exists) {
@@ -248,6 +266,18 @@ async function bindWorkspaceFromForm(runtime, normalized, projectName) {
     });
     return;
   }
+  const fs = require("fs");
+  try {
+    const resolvedReal = fs.realpathSync(workspaceRoot);
+    if (!isWorkspaceAllowed(resolvedReal, runtime.config.workspaceAllowlist)) {
+      await runtime.sendInfoCardMessage({
+        chatId: normalized.chatId,
+        replyToMessageId: normalized.messageId,
+        text: "该项目的真实路径不在允许绑定的白名单中。",
+      });
+      return;
+    }
+  } catch {}
 
   const workspaceStats = await runtime.resolveWorkspaceStats(workspaceRoot);
   if (!workspaceStats.exists) {
@@ -280,7 +310,23 @@ async function handleWhereCommand(runtime, normalized) {
   await showStatusPanel(runtime, normalized);
 }
 
-async function showStatusPanel(runtime, normalized, { replyToMessageId, noticeText = "" } = {}) {
+async function upsertPanelCard(runtime, { chatId, replyToMessageId, updateMessageId = "", card }) {
+  if (updateMessageId && typeof runtime.patchInteractiveCard === "function") {
+    try {
+      await runtime.patchInteractiveCard({ messageId: updateMessageId, card });
+      return;
+    } catch (error) {
+      console.warn(`[codex-im] panel card in-place patch failed, falling back to send: ${error.message}`);
+    }
+  }
+  await runtime.sendInteractiveCard({
+    chatId,
+    replyToMessageId,
+    card,
+  });
+}
+
+async function showStatusPanel(runtime, normalized, { replyToMessageId, updateMessageId = "", noticeText = "" } = {}) {
   const replyTarget = runtime.resolveReplyToMessageId(normalized, replyToMessageId);
   const { bindingKey, workspaceRoot } = runtime.getBindingContext(normalized);
   if (!workspaceRoot) {
@@ -314,9 +360,10 @@ async function showStatusPanel(runtime, normalized, { replyToMessageId, noticeTe
     { label: "🗑️ 清空上下文", value: "/clear" },
     { label: "🔁 切换项目", value: "/switch_project" },
   ];
-  await runtime.sendInteractiveCard({
+  await upsertPanelCard(runtime, {
     chatId: normalized.chatId,
     replyToMessageId: replyTarget,
+    updateMessageId: updateMessageId || normalized.updateMessageId || "",
     card: runtime.buildStatusPanelCard({
       workspaceRoot,
       codexParams,
@@ -328,24 +375,25 @@ async function showStatusPanel(runtime, normalized, { replyToMessageId, noticeTe
       totalThreadCount: threads.length,
       status,
       noticeText,
-      backend: process.env.AGENT_BRIDGE_BACKEND || "",
+      backend: runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "",
       quickCommandOptions,
       threadKey: normalized.threadKey !== normalized.messageId ? normalized.threadKey : "",
     }),
   });
 }
 
-async function sendWelcomeCard(runtime, normalized, { replyToMessageId = "" } = {}) {
+async function sendWelcomeCard(runtime, normalized, { replyToMessageId = "", updateMessageId = "" } = {}) {
   const replyTarget = runtime.resolveReplyToMessageId(normalized, replyToMessageId);
   const projectsRoot = normalizeWorkspacePath(
     runtime.config?.defaultProjectsRoot || ""
   ) || "~/projects";
   try {
-    await runtime.sendInteractiveCard({
+    await upsertPanelCard(runtime, {
       chatId: normalized.chatId,
       replyToMessageId: replyTarget,
+      updateMessageId: updateMessageId || normalized.updateMessageId || "",
       card: runtime.buildWelcomeCard({
-        backend: process.env.AGENT_BRIDGE_BACKEND || "",
+        backend: runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "",
         projectsRoot,
       }),
     });
@@ -421,17 +469,15 @@ function resolveBackendDisplayName(runtime) {
   if (typeof runtime?.describeBackendName === "function") {
     return runtime.describeBackendName();
   }
-  const backend = String(process.env.AGENT_BRIDGE_BACKEND || "").toLowerCase();
+  const backend = String(runtime?.backend || process.env.AGENT_BRIDGE_BACKEND || "").toLowerCase();
   const known = {
     codex: "Codex",
     opencode: "OpenCode",
     claude: "Claude",
     chuang: "Chuang",
     "chuang-os": "Chuang OS",
-    openclaw: "OpenClaw",
-    hermes: "Hermes Agent",
-    grok: "Grok",
     gemini: "Gemini CLI",
+    antigravity: "Antigravity CLI",
   };
   return known[backend] || "Agent";
 }
@@ -630,6 +676,7 @@ async function handleModelCommand(runtime, normalized) {
   }
   await runtime.showStatusPanel(normalized, {
     replyToMessageId: normalized.messageId,
+    updateMessageId: normalized.updateMessageId || (normalized.fromCard ? normalized.messageId : ""),
     noticeText: `已设置模型：${resolvedModel}${fresh ? "（已为新供应商创建独立线程）" : ""}`,
   });
 }
@@ -689,6 +736,7 @@ async function handleEffortCommand(runtime, normalized) {
   });
   await runtime.showStatusPanel(normalized, {
     replyToMessageId: normalized.messageId,
+    updateMessageId: normalized.updateMessageId || (normalized.fromCard ? normalized.messageId : ""),
     noticeText: `已设置推理强度：${resolvedEffort}`,
   });
 }
@@ -714,7 +762,7 @@ async function handleWorkspacesCommand(runtime, normalized, { replyToMessageId }
   });
 }
 
-async function showThreadPicker(runtime, normalized, { replyToMessageId } = {}) {
+async function showThreadPicker(runtime, normalized, { replyToMessageId, updateMessageId = "" } = {}) {
   const replyTarget = runtime.resolveReplyToMessageId(normalized, replyToMessageId);
   const { bindingKey, workspaceRoot } = runtime.getBindingContext(normalized);
   if (!workspaceRoot) {
@@ -737,9 +785,10 @@ async function showThreadPicker(runtime, normalized, { replyToMessageId } = {}) 
     return;
   }
 
-  await runtime.sendInteractiveCard({
+  await upsertPanelCard(runtime, {
     chatId: normalized.chatId,
     replyToMessageId: replyTarget,
+    updateMessageId: updateMessageId || normalized.updateMessageId || "",
     card: runtime.buildThreadPickerCard({
       workspaceRoot,
       threads,

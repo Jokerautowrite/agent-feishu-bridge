@@ -32,6 +32,8 @@ function normalizeFeishuTextEvent(event, config) {
     chatId: message.chat_id || "",
     threadKey: message.root_id || "",
     senderId: sender?.sender_id?.open_id || sender?.sender_id?.user_id || "",
+    senderUserId: sender?.sender_id?.user_id || "",
+    senderType: normalizeIdentifier(sender?.sender_type) || "user",
     senderOpenId: sender.sender_type === "user" ? sender.sender_id?.open_id || "" : "",
     chatType: normalizeIdentifier(message.chat_type),
     mentions,
@@ -101,6 +103,8 @@ function normalizeFeishuNonTextEvent(message, sender, config) {
     chatId: message.chat_id || "",
     threadKey: message.root_id || "",
     senderId: sender?.sender_id?.open_id || sender?.sender_id?.user_id || "",
+    senderUserId: sender?.sender_id?.user_id || "",
+    senderType: normalizeIdentifier(sender?.sender_type) || "user",
     chatType: normalizeIdentifier(message.chat_type),
     mentions: extractFeishuMentions(message),
     messageId: message.message_id || "",
@@ -114,7 +118,17 @@ function normalizeFeishuNonTextEvent(message, sender, config) {
 
 function extractCardAction(data) {
   const action = data?.action || {};
-  const value = action.value || {};
+  let value = action.value && typeof action.value === "object" ? action.value : {};
+  if (!value.kind && typeof action.option === "string" && action.option.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(action.option);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        value = parsed;
+      }
+    } catch {
+      // Ignore invalid JSON option strings and fall back to action.value.
+    }
+  }
   if (!value.kind) {
     console.log("[codex-im] card callback action missing kind", {
       action,
@@ -518,8 +532,7 @@ function parseCommand(text) {
 
   // 命令前缀：通用 / 前缀优先（/bind 等），兼容旧用户 /codex、/claude、/opencode
   const COMMAND_PREFIXES = [
-    "/openclaw", "/opencode", "/claude", "/hermes",
-    "/chuang", "/codex", "/grok", "/gemini", "/",
+    "/opencode", "/claude", "/chuang", "/codex", "/gemini", "/antigravity", "/",
   ];
 
   const exactCommands = {

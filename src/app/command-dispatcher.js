@@ -1,5 +1,7 @@
 const { normalizeWorkspacePath } = require("../shared/workspace-paths");
 const { handleGoalCommand } = require("./goal-command");
+const { exportMarkdownToFeishuDocx } = require("../infra/feishu/docx-export");
+const { queueWorkspaceThreadOperation } = require("../domain/thread/thread-service");
 const {
   PANEL_ACTION_CONFIG,
   THREAD_ACTION_CONFIG,
@@ -35,7 +37,10 @@ const CARD_ACTION_KIND_METHODS = {
 const PANEL_CARD_ACTIONS = {
   open_threads: {
     feedback: PANEL_ACTION_CONFIG.open_threads.feedback,
-    run: (runtime, normalized) => runtime.showThreadPicker(normalized, { replyToMessageId: normalized.messageId }),
+    run: (runtime, normalized) => runtime.showThreadPicker(normalized, {
+      replyToMessageId: normalized.messageId,
+      updateMessageId: normalized.messageId,
+    }),
   },
   new_thread: {
     feedback: PANEL_ACTION_CONFIG.new_thread.feedback,
@@ -56,7 +61,10 @@ const PANEL_CARD_ACTIONS = {
   },
   status: {
     feedback: PANEL_ACTION_CONFIG.status.feedback,
-    run: (runtime, normalized) => runtime.showStatusPanel(normalized, { replyToMessageId: normalized.messageId }),
+    run: (runtime, normalized) => runtime.showStatusPanel(normalized, {
+      replyToMessageId: normalized.messageId,
+      updateMessageId: normalized.messageId,
+    }),
   },
   set_model: buildPanelSelectAction(PANEL_ACTION_CONFIG.set_model),
   set_effort: buildPanelSelectAction(PANEL_ACTION_CONFIG.set_effort),
@@ -71,6 +79,84 @@ const PANEL_CARD_ACTIONS = {
     run: (runtime, normalized, action) => (
       runQuickCommandFromCard(runtime, normalized, action.selectedValue)
     ),
+  },
+  export_docx: {
+    feedback: PANEL_ACTION_CONFIG.export_docx.feedback,
+    run: async (runtime, normalized, action) => {
+      const exportKey = String(action?.requestId || "").trim();
+      const cached = exportKey && runtime.completedAnswersByExportKey?.get(exportKey);
+      if (!cached?.markdown) {
+        return { text: "该回复的导出缓存已过期或不存在（服务重启后会清空缓存），请重新生成后再导出。", kind: "info" };
+      }
+      try {
+        const senderId = typeof normalized.senderId === "string" ? normalized.senderId.trim() : "";
+        const result = await exportMarkdownToFeishuDocx(runtime.requireFeishuAdapter(), {
+          title: cached.title || "AI 回复文档",
+          markdown: cached.markdown,
+          chatId: normalized.chatId || cached.chatId || "",
+          openId: normalized.senderOpenId || normalized.openId || (senderId.startsWith("ou_") ? senderId : ""),
+        });
+        return {
+          text: `📄 已导出到飞书云文档：\n[${result.title}](${result.url})（共 ${result.blockCount} 个内容块）`,
+          kind: "info",
+        };
+      } catch (error) {
+        return { text: `导出飞书云文档失败：${error?.message || String(error)}`, kind: "error" };
+      }
+    },
+  },
+  retry_last: {
+    feedback: PANEL_ACTION_CONFIG.retry_last.feedback,
+    startImmediately: true,
+    run: async (runtime, normalized, action) => {
+      const threadId = String(action?.threadId || "").trim()
+        || runtime.getCurrentThreadContext?.(normalized)?.threadId
+        || "";
+      const last = threadId && runtime.lastUserPromptByThreadId?.get(threadId);
+      if (!last?.text) {
+        return { text: "未找到可重试的上一条消息（服务重启后会清空缓存）。", kind: "info" };
+      }
+      const chatId = normalized.chatId || last.chatId || "";
+      const chatType = normalized.chatType || runtime.resolveChatType?.(chatId) || "";
+      const isGroup = chatType === "group";
+      const isGroupAdmin = isGroup && (
+        Boolean(runtime.groupAdmins?.isAdmin?.(chatId, normalized.senderId))
+        || (Array.isArray(runtime.config?.adminOpenIds) && runtime.config.adminOpenIds.includes(normalized.senderId))
+        || (Array.isArray(runtime.config?.superAdminOpenIds) && runtime.config.superAdminOpenIds.includes(normalized.senderId))
+      );
+      const retryNormalized = {
+        ...normalized,
+        chatId,
+        chatType,
+        isGroupAdmin,
+        text: last.text,
+        command: "message",
+        attachments: [],
+        fromCard: true,
+      };
+      const bindingKey = runtime.bindingKeyByThreadId?.get(threadId)
+        || runtime.getBindingContext?.(retryNormalized)?.bindingKey
+        || "";
+      const workspaceRoot = runtime.resolveWorkspaceRootForThread?.(threadId)
+        || runtime.getBindingContext?.(retryNormalized)?.workspaceRoot
+        || "";
+      if (!bindingKey || !workspaceRoot) {
+        return { text: "当前会话还未绑定项目，无法重试。", kind: "error" };
+      }
+      return queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, async () => {
+        if (runtime.activeTurnIdByThreadId?.has(threadId) || runtime.settlingTurnByThreadId?.has(threadId)) {
+          return { text: "当前线程还有任务在运行，请先等待完成或点击停止后再重试。", kind: "info" };
+        }
+        runtime.setPendingBindingContext?.(bindingKey, retryNormalized);
+        runtime.setPendingThreadContext?.(threadId, retryNormalized);
+        await runtime.ensureThreadAndSendMessage({
+          bindingKey,
+          workspaceRoot,
+          normalized: retryNormalized,
+          threadId,
+        });
+      });
+    },
   },
 };
 
@@ -108,7 +194,10 @@ const THREAD_CARD_ACTIONS = {
 const WORKSPACE_CARD_ACTIONS = {
   status: {
     feedback: WORKSPACE_ACTION_CONFIG.status.feedback,
-    run: (runtime, normalized) => runtime.showStatusPanel(normalized, { replyToMessageId: normalized.messageId }),
+    run: (runtime, normalized) => runtime.showStatusPanel(normalized, {
+      replyToMessageId: normalized.messageId,
+      updateMessageId: normalized.messageId,
+    }),
   },
   remove: {
     feedback: WORKSPACE_ACTION_CONFIG.remove.feedback,
@@ -191,7 +280,17 @@ function executeMappedCardAction(runtime, normalized, action, actionMap) {
   return runtime.queueCardActionWithFeedback(
     normalized,
     handler.feedback,
-    () => handler.run(runtime, normalized, action),
+    async () => {
+      const result = await handler.run(runtime, normalized, action);
+      if (result && typeof result === "object" && typeof result.text === "string" && result.text.trim()) {
+        await runtime.sendCardActionFeedbackByContext?.(
+          normalized,
+          result.text,
+          result.kind || "info"
+        );
+      }
+      return result;
+    },
     { startImmediately: handler.startImmediately === true }
   );
 }
@@ -206,6 +305,8 @@ async function runCodexCommandFromCard(runtime, normalized, command, value) {
     // 用 /前缀（与当前后端一致；parseCommand 也兼容 /codex）
     text: `/${command} ${normalizedValue}`,
     command,
+    fromCard: true,
+    updateMessageId: normalized.messageId || "",
   };
   if (command === "model") {
     await runtime.handleModelCommand(synthetic);
@@ -248,8 +349,9 @@ function runQuickCommandFromCard(runtime, normalized, selectedValue) {
     return runtime.handleHelpCommand(normalized);
   }
   if (value === "/switch_project") {
-    return runtime.sendWelcomeCard(runtime, normalized, {
+    return runtime.sendWelcomeCard(normalized, {
       replyToMessageId: normalized.messageId,
+      updateMessageId: normalized.messageId,
     });
   }
   if (value === "/clear") {

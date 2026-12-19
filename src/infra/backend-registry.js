@@ -25,25 +25,15 @@ const BACKENDS = Object.freeze({
     exportName: "ChuangOsRpcClient",
     modelCatalogSource: "chuang-os-app-server",
   },
-  openclaw: {
-    modulePath: "./openclaw/rpc-client",
-    exportName: "OpenClawRpcClient",
-    modelCatalogSource: "openclaw-cli",
-  },
-  hermes: {
-    modulePath: "./hermes/rpc-client",
-    exportName: "HermesRpcClient",
-    modelCatalogSource: "hermes-config",
-  },
-  grok: {
-    modulePath: "./grok/rpc-client",
-    exportName: "GrokRpcClient",
-    modelCatalogSource: "grok-cli",
-  },
   gemini: {
     modulePath: "./gemini/rpc-client",
     exportName: "GeminiRpcClient",
     modelCatalogSource: "gemini-config",
+  },
+  antigravity: {
+    modulePath: "./antigravity/rpc-client",
+    exportName: "AntigravityRpcClient",
+    modelCatalogSource: "antigravity-cli",
   },
 });
 

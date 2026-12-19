@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const { StringDecoder } = require("string_decoder");
 const os = require("os");
 const WebSocket = require("ws");
 const { normalizeLogLevel, shouldLogCodexTraffic } = require("../../shared/log-level");
@@ -103,8 +104,10 @@ class CodexRpcClient {
       console.error(`[codex-im] failed to spawn Codex app-server via ${selectedCommand || this.codexCommand}: ${error.message}`);
     });
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stdout.on("data", (chunk) => {
-      this.stdoutBuffer += chunk.toString("utf8");
+      this.stdoutBuffer += stdoutDecoder.write(chunk);
       const lines = this.stdoutBuffer.split("\n");
       this.stdoutBuffer = lines.pop() || "";
       for (const line of lines) {
@@ -117,7 +120,7 @@ class CodexRpcClient {
     });
 
     child.stderr.on("data", (chunk) => {
-      const text = chunk.toString("utf8").trim();
+      const text = stderrDecoder.write(chunk).trim();
       if (text) {
         console.error(`[codex-im] codex stderr: ${text}`);
       }
@@ -808,13 +811,13 @@ function normalizeAccessMode(value) {
   if (normalized === "default") {
     return "current";
   }
-  return (normalized === "full-access" || normalized === "group-readonly") ? normalized : "";
+  return (normalized === "full-access" || normalized === "group-readonly" || normalized === "bot-relay") ? normalized : "";
 }
 
 function buildExecutionPolicies(accessMode, workspaceRoot) {
   // 群聊强制只读沙箱：物理上禁止任何写/删/清空操作（read-only sandbox 直接拒绝写入）。
   // 这是对抗 prompt injection 的最硬防线，不依赖模型自觉。
-  if (accessMode === "group-readonly") {
+  if (accessMode === "group-readonly" || accessMode === "bot-relay") {
     return {
       approvalPolicy: "on-request",
       sandboxPolicy: { type: "readOnly", networkAccess: true },

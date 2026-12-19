@@ -2,6 +2,7 @@ const net = require("net");
 const os = require("os");
 const fs = require("fs");
 const path = require("path");
+const { StringDecoder } = require("string_decoder");
 const { normalizeLogLevel, shouldLogCodexTraffic } = require("../../shared/log-level");
 
 const IS_WINDOWS = os.platform() === "win32";
@@ -109,8 +110,9 @@ class CodexRpcClient {
         this.notifyTransportFailure(error, "socket-error");
         this.scheduleReconnect();
       });
+      const stdoutDecoder = new StringDecoder("utf8");
       socket.on("data", (chunk) => {
-        this.stdoutBuffer += chunk.toString("utf8");
+        this.stdoutBuffer += stdoutDecoder.write(chunk);
         const lines = this.stdoutBuffer.split("\n");
         this.stdoutBuffer = lines.pop() || "";
         for (const line of lines) {
@@ -121,6 +123,14 @@ class CodexRpcClient {
         }
       });
       socket.on("close", () => {
+        const trailing = stdoutDecoder.end();
+        if (trailing) {
+          this.stdoutBuffer += trailing;
+        }
+        if (this.stdoutBuffer.trim()) {
+          this.handleIncoming(this.stdoutBuffer.trim());
+        }
+        this.stdoutBuffer = "";
         this.isReady = false;
         this.socket = null;
         const closeError = new Error("Chuang app-server socket closed");
@@ -874,10 +884,16 @@ function normalizeAccessMode(value) {
   if (normalized === "default") {
     return "current";
   }
-  return normalized === "full-access" ? normalized : "";
+  return (normalized === "full-access" || normalized === "group-readonly" || normalized === "bot-relay") ? normalized : "";
 }
 
 function buildExecutionPolicies(accessMode, workspaceRoot) {
+  if (accessMode === "group-readonly" || accessMode === "bot-relay") {
+    return {
+      approvalPolicy: "on-request",
+      sandboxPolicy: { type: "readOnly", networkAccess: true },
+    };
+  }
   if (accessMode === "full-access") {
     return {
       approvalPolicy: "never",

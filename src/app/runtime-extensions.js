@@ -15,6 +15,9 @@ function loadPrivateTextHook(file) {
 }
 
 module.exports = {
-  privateText: loadPrivateTextHook(process.env.CODEX_IM_PRIVATE_TEXT_HOOK),
+  privateText: loadPrivateTextHook(
+    (process.env.AGENT_BRIDGE_PRIVATE_TEXT_HOOK || "").trim()
+      || (process.env.CODEX_IM_PRIVATE_TEXT_HOOK || "").trim()
+  ),
   codexProfiles: emptyCodexProfiles,
 };

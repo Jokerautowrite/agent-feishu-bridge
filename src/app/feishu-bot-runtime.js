@@ -113,7 +113,7 @@ class FeishuBotRuntime {
       requestTimeoutMs: config.codexRpcTimeoutMs,
       turnStartTimeoutMs: config.codexTurnStartTimeoutMs,
       sessionStore: this.sessionStore,
-      onTransportFailure: ({ error, source }) => this.handleCodexTransportFailure(error, source),
+      onTransportFailure: ({ error, source, provider }) => this.handleCodexTransportFailure(error, source, provider),
     };
     const useProviderRouter = AGENT_BRIDGE_BACKEND === "codex"
       && config.codexProviders
@@ -209,6 +209,41 @@ class FeishuBotRuntime {
     }
   }
 
+  async stop() {
+    if (this.runtimeKeepalive) {
+      clearInterval(this.runtimeKeepalive);
+      this.runtimeKeepalive = null;
+    }
+    if (this.staleTurnWatchdog) {
+      clearInterval(this.staleTurnWatchdog);
+      this.staleTurnWatchdog = null;
+    }
+    if (this.proactiveOutboxTimer) {
+      clearInterval(this.proactiveOutboxTimer);
+      this.proactiveOutboxTimer = null;
+    }
+    for (const timer of this.replyFlushTimersByRunKey.values()) {
+      clearTimeout(timer);
+    }
+    this.replyFlushTimersByRunKey.clear();
+    try {
+      this.wsClient?.close?.();
+    } catch {}
+    try {
+      this.codex?.stopSseLoop?.();
+      this.codex?.killAll?.();
+      this.codex?.close?.();
+      this.codex?.disconnect?.();
+      if (this.codex?.child && this.codex.child.exitCode === null) {
+        this.codex.child.kill("SIGTERM");
+      }
+    } catch {}
+    try {
+      this.deliveryReceipts?.close?.();
+    } catch {}
+    this.flushSessionStore();
+  }
+
   validateConfig() {
     if (!this.config.feishu.appId || !this.config.feishu.appSecret) {
       throw new Error("FEISHU_APP_ID and FEISHU_APP_SECRET are required for feishu-bot mode");
@@ -232,7 +267,7 @@ class FeishuBotRuntime {
       this.lark = require("@larksuiteoapi/node-sdk");
     } catch {
       throw new Error(
-        "Missing @larksuiteoapi/node-sdk. Run `npm install` in codex-im before starting feishu-bot mode."
+        "Missing @larksuiteoapi/node-sdk. Run `npm install` in agent-feishu-bridge before starting feishu-bot mode."
       );
     }
 
@@ -267,24 +302,30 @@ class FeishuBotRuntime {
       "im.chat.member.bot.added_v1": async (data) => {
         const chatId = String(data?.chat_id || "").trim();
         const operatorOpenId = String(data?.operator_id?.open_id || "").trim();
-        if (!chatId || !operatorOpenId) {
+        if (!chatId) {
           return;
         }
         console.log(
-          `[codex-im] bot added to group chat=${chatId} by operator=${operatorOpenId.slice(0, 8)}...`
+          `[codex-im] bot added to group chat=${chatId} by operator=${operatorOpenId ? `${operatorOpenId.slice(0, 8)}...` : "<unknown>"}`
         );
-        // 未授权群自动退群（v3.0 群聊安全铁律 #2/#3）：
-        // 只有显式配置了 groupAllowedChats 且开启 groupAutoLeave 才生效；
-        // 未配置白名单时保持旧行为（不主动退群，仅把拉入者记为管理员）。
         const allowedChats = Array.isArray(this.config.groupAllowedChats)
           ? this.config.groupAllowedChats
           : [];
-        const autoLeaveEnabled = Boolean(this.config.groupAutoLeave) && allowedChats.length > 0;
-        if (autoLeaveEnabled && !allowedChats.includes(chatId)) {
-          await this.handleUnauthorizedGroupAdded(chatId, operatorOpenId);
+        const privateGroupAllowlist = Array.isArray(this.config.privateAdminGroupChats)
+          ? this.config.privateAdminGroupChats
+          : [];
+        const effectiveAllowed = this.config.privateAdminOnly
+          ? Array.from(new Set([...allowedChats, ...privateGroupAllowlist]))
+          : allowedChats;
+        const autoLeaveEnabled = Boolean(this.config.groupAutoLeave)
+          && (Boolean(this.config.privateAdminOnly) || effectiveAllowed.length > 0);
+        if (autoLeaveEnabled && !effectiveAllowed.includes(chatId)) {
+          await this.handleUnauthorizedGroupAdded(chatId, operatorOpenId || "<unknown>");
           return;
         }
-        await this.groupAdmins.addAdmin(chatId, operatorOpenId);
+        if (operatorOpenId) {
+          await this.groupAdmins.addAdmin(chatId, operatorOpenId);
+        }
       },
     });
 
@@ -317,15 +358,22 @@ class FeishuBotRuntime {
     }
   }
 
-  handleCodexTransportFailure(error, source) {
+  handleCodexTransportFailure(error, source, provider = "") {
     const detail = String(error?.message || error || "transport unavailable")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 240);
     const transport = String(source || "transport").trim() || "transport";
+    const threadProviders = this.codex?.threadProvider instanceof Map ? this.codex.threadProvider : null;
     for (const [threadId, turnId] of this.activeTurnIdByThreadId.entries()) {
       if (!threadId || !turnId) {
         continue;
+      }
+      if (provider && threadProviders) {
+        const ownerProvider = threadProviders.get(threadId);
+        if (ownerProvider && ownerProvider !== provider) {
+          continue;
+        }
       }
       appDispatcher.onCodexMessage(this, {
         method: "turn/failed",
@@ -511,6 +559,18 @@ class FeishuBotRuntime {
         this.runtimeKeepalive = null;
         this.flushSessionStore();
         process.exit(1);
+        return;
+      }
+      if (this.codex?.clients instanceof Map) {
+        for (const [providerName, client] of this.codex.clients.entries()) {
+          if (client?.mode === "spawn" && client?.child) {
+            const exited = client.child.exitCode !== null || client.child.signalCode !== null;
+            if (exited) {
+              console.error(`[codex-im] Codex provider ${providerName} stopped; clearing client for lazy respawn`);
+              this.codex.clients.delete(providerName);
+            }
+          }
+        }
         return;
       }
       if (this.codex.mode !== "spawn" || !this.codex.child) {
@@ -733,7 +793,7 @@ class FeishuBotRuntime {
   }
 
   describeBackendName() {
-    return resolveAgentMeta(process.env.AGENT_BRIDGE_BACKEND || "").name;
+    return resolveAgentMeta(this.backend || process.env.AGENT_BRIDGE_BACKEND || "").name;
   }
 
   async switchCodexAppServerProfile(profileAlias) {
@@ -874,18 +934,23 @@ async function handleInboundFeishuMessage(runtime, data) {
   let ledgerClaimed = false;
   console.log(`[codex-im] inbound stage=received message=${logMessageId}`);
   try {
-    const ledgerClaim = await runtime.deliveryReceipts.claimInbound(data);
-    ledgerClaimed = true;
+    const ledgerEnabled = Boolean(runtime.deliveryReceipts) && runtime.deliveryReceipts.enabled !== false;
+    const ledgerClaim = ledgerEnabled
+      ? await runtime.deliveryReceipts.claimInbound(data)
+      : { duplicate: false };
+    ledgerClaimed = ledgerEnabled;
     if (ledgerClaim.duplicate) {
       console.warn(`[codex-im] inbound stage=duplicate_ledger message=${logMessageId}`);
       return;
     }
     if (!claimInboundMessage(runtime.recentInboundMessageIds, messageId)) {
       console.warn(`[codex-im] inbound stage=duplicate_memory message=${logMessageId}`);
-      await runtime.deliveryReceipts?.recordSuppressed?.({
-        inboundMessageId: messageId,
-        reason: "duplicate-memory",
-      });
+      if (ledgerEnabled) {
+        await runtime.deliveryReceipts?.recordSuppressed?.({
+          inboundMessageId: messageId,
+          reason: "duplicate-memory",
+        });
+      }
       return;
     }
 
@@ -895,7 +960,7 @@ async function handleInboundFeishuMessage(runtime, data) {
     // dispatch 返回时只代表消息已被受理；真正起 turn 的路径会登记 run。
     // 没起 turn 的（群聊忽略、命令、欢迎卡等）按 suppressed 收口，
     // 否则账本会留下永远不会终结的 pending。
-    if (!runtime.deliveryReceipts.hasTurnStarted?.(messageId)) {
+    if (ledgerClaimed && !runtime.deliveryReceipts.hasTurnStarted?.(messageId)) {
       await runtime.deliveryReceipts.recordSuppressed?.({
         inboundMessageId: messageId,
         reason: "no-turn",
@@ -1200,7 +1265,7 @@ async function sendLocalAttachmentWithRuntime(runtime, {
     });
   }
   let imageKey;
-  if (fileType === "mp4" && privateTasks(runtime, chatId)) {
+  if (fileType === "mp4") {
     const media = await prepareMp4(fileBuffer);
     msgType = media.msgType;
     duration = media.duration || null;

@@ -113,6 +113,43 @@ async function main() {
   );
   assert(!failedEvents.some((event) => event.method === "turn/completed" && event.params.turnId === failed.turnId));
 
+  // bot-relay 与 group-readonly 都必须强制 plan 只读并禁用写/执行工具，绝不能传 dangerously-skip-permissions
+  const policyLog = path.join(fixture, "policy.invocations");
+  const policyEvents = [];
+  const policyClient = createClient(
+    new SessionStore({ filePath: path.join(fixture, "policy.json") }),
+    policyEvents,
+    policyLog
+  );
+  for (const [accessMode, text] of [
+    ["group-readonly", "group-readonly prompt"],
+    ["bot-relay", "bot-relay prompt"],
+    [" Bot-Relay ", "bot-relay normalized prompt"],
+    ["full-access", "full-access prompt"],
+  ]) {
+    const t = (await policyClient.startThread({ cwd: fixture })).threadId;
+    const turn = await policyClient.sendUserMessage({
+      threadId: t,
+      text,
+      accessMode,
+      workspaceRoot: fixture,
+    });
+    await waitFor(policyEvents, (event) => event.method === "turn/completed" && event.params.turnId === turn.turnId);
+  }
+  const policyInvocations = readInvocations(policyLog);
+  for (const idx of [0, 1, 2]) {
+    const args = policyInvocations[idx].args;
+    const pmIdx = args.indexOf("--permission-mode");
+    assert.equal(pmIdx >= 0 ? args[pmIdx + 1] : null, "plan");
+    const dtIdx = args.indexOf("--disallowedTools");
+    assert.deepStrictEqual(
+      dtIdx >= 0 ? args.slice(dtIdx + 1, dtIdx + 5) : [],
+      ["Bash", "Edit", "Write", "NotebookEdit"]
+    );
+    assert(!args.includes("--dangerously-skip-permissions"));
+  }
+  assert(policyInvocations[3].args.includes("--dangerously-skip-permissions"));
+
   const modelClient = new ClaudeRpcClient({
     model: "group/claude",
     magpieModels: [
@@ -295,19 +332,27 @@ function runFakeClaude() {
       || arg === "second prompt"
       || arg === "fail prompt"
       || arg === "official prompt"
+      || arg === "group-readonly prompt"
+      || arg === "bot-relay prompt"
+      || arg === "bot-relay normalized prompt"
+      || arg === "full-access prompt"
   ) || "";
   if (invocationPath) {
     const existing = fs.existsSync(invocationPath)
       ? JSON.parse(fs.readFileSync(invocationPath, "utf8"))
       : [];
-    existing.push({
+    const record = {
       prompt,
       resumedSessionId: resumeIndex >= 0 ? args[resumeIndex + 1] || null : null,
       model: modelIndex >= 0 ? args[modelIndex + 1] || null : null,
       anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL || null,
       anthropicModel: process.env.ANTHROPIC_MODEL || null,
       anthropicAuthTokenSet: Boolean(process.env.ANTHROPIC_AUTH_TOKEN),
-    });
+    };
+    if (prompt.includes("readonly") || prompt.includes("bot-relay") || prompt.includes("full-access")) {
+      record.args = args;
+    }
+    existing.push(record);
     fs.writeFileSync(invocationPath, JSON.stringify(existing));
   }
   const failed = prompt === "fail prompt";

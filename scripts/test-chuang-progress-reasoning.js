@@ -115,8 +115,12 @@ function testPrivateChuangProgressAppearsInReasoningPanel() {
   assert.doesNotMatch(cardText, /启动判断|收口判断|思考量/);
   const parts = Array.from({length: 7}, (_,i) => '核对第'+i+'项：'+ '公开说明'.repeat(160));
   runtime.reasoningTraceByRunKey.set(`${threadId}:${turnId}`, parts.map((summary,i)=>({itemId:String(i),summary})));
-  const panel = collectCardText(buildCardKitFinalCard(runtime,entry).body.elements[1]);
-  assert.ok(panel.includes(parts.join('\n\n')));
+  const finalPanelEl = buildCardKitFinalCard(runtime, entry).body.elements.find((el) => el.header?.title?.content?.includes("💭"));
+  assert.equal(finalPanelEl.expanded, false);
+  const panel = collectCardText(finalPanelEl);
+  assert.match(panel, /省略/);
+  assert.ok(panel.includes(parts.at(-1)));
+  assert.ok(Buffer.byteLength(panel, 'utf8') <= 6 * 1024 + 256);
   assert.match(cardText, /准备阶段：准备上下文/);
   assert.match(cardText, /执行：检查运行状态/);
 }
@@ -210,6 +214,7 @@ async function testChuangOsSummaryDeltasReachCardsWithoutLeakingToAnswer() {
   for (const chatType of ["p2p", "group"]) {
     const context = { threadId, turnId, chatId };
     const runtime = createRuntime({ chatType });
+    runtime.backend = "chuang-os";
     const updates = [];
     runtime.pendingChatContextByThreadId.set(threadId, { chatId });
     runtime.clearPendingReactionForThread = async () => {};
@@ -254,15 +259,17 @@ async function testChuangOsSummaryDeltasReachCardsWithoutLeakingToAnswer() {
 
     assert.ok(updates.length >= 1, "流式卡片必须收到刷新");
     const streamingCard = updates[updates.length - 1];
-    const streamingReasoningPanel = streamingCard.body.elements[1];
-    const streamingOutputText = collectCardText(streamingCard.body.elements[2]);
+    const panel = card => card.body.elements.find(el => el.header?.title?.content?.includes("💭"));
+    const outsidePanel = card => card.body.elements.filter(el => el !== panel(card)).map(collectCardText).join("\n");
+    const streamingReasoningPanel = panel(streamingCard);
+    const streamingOutputText = outsidePanel(streamingCard);
     const finalCard = buildCardKitFinalCard(runtime, {
       ...runtime.replyCardByRunKey.get(runKey),
       state: "completed",
       answerText: "完成卡片正文。",
     });
-    const finalReasoningPanel = finalCard.body.elements[1];
-    const finalOutputText = finalCard.body.elements.slice(2).map(collectCardText).join("\n");
+    const finalReasoningPanel = panel(finalCard);
+    const finalOutputText = outsidePanel(finalCard);
     assert.match(finalOutputText, /完成卡片正文/);
     const finalAnswerText = runtime.replyCardByRunKey.get(runKey).answerText || "";
 
@@ -273,7 +280,8 @@ async function testChuangOsSummaryDeltasReachCardsWithoutLeakingToAnswer() {
         collectCardText(streamingReasoningPanel).includes(mergedSummary),
         "私聊真实流式卡片必须读到合并后的公开摘要"
       );
-      assert.equal(finalReasoningPanel.expanded, true);
+      assert.equal(finalReasoningPanel.expanded, false);
+      assert.doesNotMatch(collectCardText(finalCard), /工具执行|等待公开过程说明/);
       assert.match(finalReasoningPanel.header.title.content, /推理过程（完成）/);
       assert.ok(
         collectCardText(finalReasoningPanel).includes(mergedSummary),
@@ -415,7 +423,8 @@ async function testOpenCodeSummaryRoundTrip() {
   assert.equal(panel(cards.at(-1)).expanded, true);
   assert.equal(panel(final).expanded, false);
   assert.ok(panel(cards.at(-1)).elements[0].content.endsWith("【尾部】\n\n再次核对 SDK"));
-  assert.equal(panel(final).elements[0].content, note + "\n\n再次核对 SDK");
+  assert.match(panel(final).elements[0].content, /省略[\s\S]*【尾部】\n\n再次核对 SDK$/);
+  assert.ok(Buffer.byteLength(panel(final).elements[0].content, "utf8") <= 6 * 1024 + 256);
   assert.ok(!JSON.stringify(final.body.elements.filter(el => el !== panel(final))).includes("核对档位"));
   delta("part-early", "核对路径");
   assert.deepEqual(answers, [], "a delta without a known part type is not an answer");
@@ -444,7 +453,7 @@ async function testOpenCodeSummaryRoundTrip() {
 }
 
 async function testPrivateProgressWindow() {
-  for (const backend of ["opencode", "codex"]) {
+  for (const backend of ["opencode", "codex", "chuang-os"]) {
     for (const cardKit of [true, false]) {
       const runtime = createRuntime();
       runtime.backend = backend;
@@ -476,8 +485,8 @@ async function testPrivateProgressWindow() {
         await flushAssistantReplyCardNow(runtime, ctx);
         assert.equal(panel().expanded, true);
         const text = panel().elements[0].content;
-        assert.ok(text.endsWith("末尾" + i) && Array.from(text).length < 330);
-        assert.doesNotMatch(text, /分篇|前文|�/);
+        assert.ok(text.endsWith("末尾" + i) && Array.from(text).length <= 1250);
+        assert.doesNotMatch(text, /分篇|前文|\uFFFD/);
       }
       if (cardKit) {
         const { refreshStreamingStatus } = require("../src/presentation/card/card-service");
@@ -491,17 +500,23 @@ async function testPrivateProgressWindow() {
       await runtime.upsertAssistantReplyCard({ ...ctx, text: "回答完整。", state: "completed" });
       assert.equal(panel().expanded, false);
       assert.match(panel().elements[0].content, /省略[\s\S]*末尾9$/);
-      assert.doesNotMatch(JSON.stringify(main.at(-1)), /已过期|分篇|续篇|�/);
+      assert.doesNotMatch(JSON.stringify(main.at(-1)), /已过期|分篇|续篇|\uFFFD/);
+      assert.match(collectCardText(main.at(-1)), /任务进展 · 最近动态/);
       assert.match(collectCardText(main.at(-1)), /最新操作/);
       assert.match(collectCardText(main.at(-1)), /回答完整/);
       assert.equal(extra.length, 0, "a long process must never send a second card");
       assert.equal(runtime.replyCardByRunKey.has(key), false);
       main.length = 0;
+      const sentFiles = [];
+      runtime.sendFileMessage = async (payload) => { sentFiles.push(payload); return { data: { message_id: "md-1" } }; };
       const body = "正文开头" + "正文".repeat(3100) + "最后结论";
       await runtime.upsertAssistantReplyCard({ ...ctx, turnId: "two", text: body, state: "completed" });
-      assert.equal(extra.length, 1, "only a long answer sends a continuation");
-      assert.match(collectCardText(extra[0]), /最后结论/);
-      assert.doesNotMatch(JSON.stringify(extra[0]), /推理过程|末尾9/);
+      assert.equal(extra.length, 0, "no continuation cards for long answers");
+      assert.equal(sentFiles.length, 1, "long answers (>16KB) send one .md attachment");
+      assert.equal(sentFiles[0].fileType, "stream");
+      assert.equal(sentFiles[0].msgType, "file");
+      assert.match(sentFiles[0].fileBuffer.toString("utf8"), /最后结论$/);
+      assert.doesNotMatch(sentFiles[0].fileBuffer.toString("utf8"), /推理过程|末尾9/);
     }
   }
 }
@@ -510,7 +525,8 @@ async function testPrivateProcessPages() {
   const note = "开始。" + "核验🧪".repeat(4500) + "【末尾】";
   for (const chatType of ["p2p", "group"]) {
     const runtime = createRuntime({ chatType });
-    runtime.backend = "chuang-os";
+    // The legacy adapter still paginates, unlike Chuang OS.
+    runtime.backend = "chuang";
     const context = { chatId: "chat-chuang", threadId: "pages", turnId: "one" };
     const key = "pages:one";
     const cards = [];
@@ -537,6 +553,7 @@ async function testPrivateProcessPages() {
       },
     });
     handleCodexMessage(runtime, { method: "turn/started", params: context });
+    await runtime.upsertAssistantReplyCard({ ...context, deferFlush: true });
     handleCodexMessage(runtime, {
       method: "item/reasoning/summaryTextDelta", params: { ...context, itemId: "public", delta: note },
     });
@@ -549,23 +566,18 @@ async function testPrivateProcessPages() {
     }
     await flushAssistantReplyCardNow(runtime, context);
     const panelText = (card, i) => card.body.elements[i].elements[0].content;
-    assert.ok(panelText(cards.at(-1), 1).endsWith("【末尾】"), "show latest progress while streaming");
-    await assert.rejects(finish(), /synthetic process page failure/);
-    assert.equal(pages.length, 1);
-    await flushAssistantReplyCardNow(runtime, context);
+    assert.ok(panelText(cards.at(-1), 0).endsWith("【末尾】"), "show latest progress while streaming");
+    await finish();
+    assert.equal(pages.length, 0, "unified chuang reasoning must never send process pages");
     assert.equal(runtime.replyCardByRunKey.has(key), false);
     const final = cards.at(-1);
-    const text = panelText(final, 1).split("\n\n_（")[0] + pages.map(card => panelText(card, 0)).join("");
-    assert.equal(text.length, note.length);
-    assert.ok(text === note, "continuation retry must not drop or duplicate text");
-    const totalPages = pages.length + 1;
-    assert.match(final.body.elements[1].header.title.content, new RegExp(`推理过程（1/${totalPages}）`));
-    pages.forEach((card, index) => {
-      assert.match(card.body.elements[0].header.title.content, new RegExp(`推理过程（${index + 2}/${totalPages}）`));
-    });
-    assert.ok(pageSends.every((args) => !args.replyToMessageId), "continuation pages stay in order without reply quote");
-    assert.match(collectCardText(final.body.elements[2]), /回答内容/);
-    for (const card of cards.concat(pages)) {
+    assert.equal(final.body.elements[0].expanded, false, "completed reasoning panel must auto-collapse");
+    const text = panelText(final, 0);
+    assert.match(text, /省略[\s\S]*【末尾】$/);
+    assert.ok(Buffer.byteLength(text, "utf8") <= 6 * 1024 + 256, "completed reasoning panel capped at ~6KB");
+    assert.match(final.body.elements[0].header.title.content, /推理过程（完成）/);
+    assert.match(collectCardText(final.body.elements[1]), /回答内容/);
+    for (const card of cards) {
       assert.ok(Buffer.byteLength(JSON.stringify(card)) < 30 * 1024);
       assert.doesNotMatch(JSON.stringify(card), /\\ud[89ab][0-9a-f]{2}|\\ud[cdef][0-9a-f]{2}/i);
     }

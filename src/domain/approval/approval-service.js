@@ -47,7 +47,8 @@ async function applyApprovalDecision(runtime, {
 
   try {
     // Do not persist permission changes when response transport fails.
-    await runtime.codex.sendResponse(
+    const responseClient = approval.bridgeClient || runtime.codex;
+    await responseClient.sendResponse(
       approval.requestId,
       codexMessageUtils.buildApprovalResponsePayload(decision)
     );
@@ -227,6 +228,13 @@ async function handleApprovalCardActionAsync(runtime, action, data) {
   const approval = runtime.pendingApprovalByThreadId.get(action.threadId);
   if (!approval || String(approval.requestId) !== String(action.requestId)) {
     await runtime.sendCardActionFeedback(data, "该授权请求已失效。", "error");
+    return;
+  }
+  const eventChatId = String(data?.context?.open_chat_id || data?.open_chat_id || "").trim();
+  const eventMsgId = String(data?.context?.open_message_id || data?.open_message_id || "").trim();
+  if ((approval.chatId && eventChatId && eventChatId !== approval.chatId)
+    || (approval.cardMessageId && eventMsgId && eventMsgId !== approval.cardMessageId)) {
+    await runtime.sendCardActionFeedback(data, "该授权卡片与原会话不匹配。", "error");
     return;
   }
 
