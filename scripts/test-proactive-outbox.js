@@ -102,6 +102,55 @@ async function main() {
   });
   assert.equal(dryReport.sent, 0);
   assert.equal(drySent.length, 0);
+  assert.equal(dryReport.archived, 0);
+  assert.equal(fs.existsSync(path.join(outbox, "proactive-dry.json")), true);
+  assert.equal(fs.readdirSync(path.join(outbox, "archive")).length, 1);
+  const subsequent = await pollProactiveOutboxOnce({dir: outbox, feishuAdapter: adapter, sessionStore});
+  assert.equal(subsequent.sent, 1);
+  assert.equal(subsequent.archived, 1);
+
+  // Unknown HTTP outcome: once claimed, restart must not replay the file.
+  const late = path.join(outbox, "late.json");
+  fs.writeFileSync(late, JSON.stringify({ text: "late" }));
+  let calls = 0;
+  const interrupted = await pollProactiveOutboxOnce({dir: outbox, explicitChatId: "oc_test",
+    feishuAdapter: {async sendResourceMessage() { calls++; throw Error("ambiguous"); }}});
+  assert.equal(interrupted.needsReview, 1);
+  assert.equal(interrupted.failed, 1);
+  assert.equal(calls, 1);
+  delete require.cache[require.resolve("../src/app/proactive-outbox-runtime")];
+  const restarted = require("../src/app/proactive-outbox-runtime").pollProactiveOutboxOnce;
+  const afterRestart = await restarted({dir: outbox, explicitChatId: "oc_test", feishuAdapter: adapter});
+  assert.equal(afterRestart.sent, 0);
+  assert.equal(afterRestart.needsReview, 1);
+  assert.equal(fs.readdirSync(outbox).some(n => n.startsWith("late.json.delivery-pending-")), true);
+
+  // An independent module instance (a second poller) may only see the claim.
+  const parallel = path.join(root, "parallel");
+  fs.mkdirSync(parallel);
+  fs.writeFileSync(path.join(parallel, "two.json"), JSON.stringify({ text: "once" }));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let started;
+  const entered = new Promise(resolve => { started = resolve; });
+  const first = pollProactiveOutboxOnce({dir: parallel, explicitChatId: "oc_test", feishuAdapter: {
+    async sendResourceMessage() { started(); await gate; }
+  }});
+  await entered;
+  assert.equal((await restarted({dir: parallel, explicitChatId: "oc_test", feishuAdapter: adapter})).sent, 0);
+  release();
+  assert.equal((await first).archived, 1);
+
+  // Simulate a confirmed send followed by disk/archive failure. No resend.
+  const broken = path.join(root, "broken");
+  fs.mkdirSync(broken);
+  fs.writeFileSync(path.join(broken, "archive"), "not a directory");
+  fs.writeFileSync(path.join(broken, "one.json"), JSON.stringify({ text: "once" }));
+  const archiveError = await pollProactiveOutboxOnce({dir: broken, explicitChatId: "oc_test", feishuAdapter: adapter});
+  assert.equal(archiveError.sent, 1);
+  assert.equal(archiveError.archived, 0);
+  assert.equal(archiveError.needsReview, 1);
+  assert.equal((await restarted({dir: broken, explicitChatId: "oc_test", feishuAdapter: adapter})).sent, 0);
 
   fs.rmSync(root, { recursive: true, force: true });
   console.log("proactive outbox fixtures ok");

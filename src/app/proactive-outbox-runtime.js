@@ -1,9 +1,10 @@
 const fs = require("fs");
 const path = require("path");
+const { randomUUID } = require("node:crypto");
 const { normalizeWorkspacePath } = require("../shared/workspace-paths");
 
 const activeOutboxDirs = new Set();
-const sentOutboxFiles = new Set();
+const PENDING_TAG = ".delivery-pending-";
 
 async function pollProactiveOutboxOnce({
   dir,
@@ -24,8 +25,11 @@ async function pollProactiveOutboxOnce({
 
   try {
     let fileNames;
+    let needsReview;
     try {
-      fileNames = fs.readdirSync(outboxDir)
+      const names = fs.readdirSync(outboxDir);
+      needsReview = names.filter((name) => /\.json\.delivery-pending-[0-9a-f-]{36}$/.test(name)).length;
+      fileNames = names
         .filter((name) => name.endsWith(".json"))
         .sort();
     } catch (error) {
@@ -44,11 +48,13 @@ async function pollProactiveOutboxOnce({
       report.scanned += 1;
       const fullPath = path.join(outboxDir, fileName);
       let entry;
+      let raw;
       try {
         if (!fs.statSync(fullPath).isFile()) {
           continue;
         }
-        entry = JSON.parse(fs.readFileSync(fullPath, "utf8"));
+        raw = fs.readFileSync(fullPath, "utf8");
+        entry = JSON.parse(raw);
       } catch {
         report.skipped += 1;
         continue;
@@ -64,32 +70,41 @@ async function pollProactiveOutboxOnce({
         continue;
       }
 
-      if (!dryRun && !sentOutboxFiles.has(fullPath)) {
-        try {
-          await feishuAdapter.sendResourceMessage({
-            chatId,
-            replyToMessageId: "",
-            replyInThread: false,
-            msgType: "text",
-            content: JSON.stringify({ text: entry.text }),
-          });
-          sentOutboxFiles.add(fullPath);
-          report.sent += 1;
-        } catch {
-          report.failed += 1;
-          continue;
-        }
+      if (dryRun) {
+        report.skipped += 1;
+        continue;
       }
-
+      // Claim on the same filesystem before the first external side effect.
+      // An unknown delivery must never re-enter the send queue after restart.
+      const pendingPath = fullPath + PENDING_TAG + randomUUID();
       try {
-        archiveProactiveEntry(fullPath);
-        sentOutboxFiles.delete(fullPath);
+        fs.renameSync(fullPath, pendingPath);
+      } catch (error) {
+        if (error.code === "ENOENT") report.skipped += 1; // another worker claimed it
+        else report.failed += 1;
+        continue;
+      }
+      try {
+        if (fs.readFileSync(pendingPath, "utf8") !== raw) throw Error("Queue entry changed before claim");
+        await feishuAdapter.sendResourceMessage({
+          chatId,
+          replyToMessageId: "",
+          replyInThread: false,
+          msgType: "text",
+          content: JSON.stringify({ text: entry.text }),
+        });
+        report.sent += 1;
+        archiveProactiveEntry(pendingPath, fileName);
         report.archived += 1;
       } catch {
+        // Could be accepted remotely (or merely sent but not archived).
+        // Keep original bytes for operator reconciliation, not a blind retry.
+        needsReview += 1;
         report.failed += 1;
       }
     }
 
+    if (needsReview) report.needsReview = needsReview;
     return report;
   } finally {
     activeOutboxDirs.delete(lockKey);
@@ -122,19 +137,21 @@ function resolveProactiveChatId({ entry, bindings, explicitChatId = "" }) {
   return uniqueChatIds.length === 1 ? uniqueChatIds[0] : "";
 }
 
-function archiveProactiveEntry(fullPath) {
+function archiveProactiveEntry(fullPath, originalName = path.basename(fullPath)) {
   const archiveDir = path.join(path.dirname(fullPath), "archive");
   fs.mkdirSync(archiveDir, { recursive: true });
-  const target = path.join(archiveDir, path.basename(fullPath));
-  if (!fs.existsSync(target)) {
-    fs.renameSync(fullPath, target);
-    return target;
+  let target = path.join(archiveDir, path.basename(originalName));
+  // link is atomic no-replace even if two workers archive the same basename.
+  try {
+    fs.linkSync(fullPath, target);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const parsed = path.parse(path.basename(originalName));
+    target = path.join(archiveDir, `${parsed.name}-${randomUUID()}${parsed.ext}`);
+    fs.linkSync(fullPath, target);
   }
-  const parsed = path.parse(path.basename(fullPath));
-  const archivedAt = new Date().toISOString().replace(/[:.]/g, "-");
-  const nextTarget = path.join(archiveDir, `${parsed.name}-${archivedAt}${parsed.ext}`);
-  fs.renameSync(fullPath, nextTarget);
-  return nextTarget;
+  fs.unlinkSync(fullPath);
+  return target;
 }
 
 module.exports = {
