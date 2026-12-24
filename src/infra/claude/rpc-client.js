@@ -21,6 +21,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const { splitCacheUsage } = require("../../shared/cache-usage");
+const guidance = require("../cli-guidance");
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const DEFAULT_CWD = process.env.CLAUDE_BRIDGE_CWD || os.homedir();
@@ -217,7 +218,7 @@ function windowFromDescription(description) {
 // 首个事件的等待上限：超过就认定后端没起来，主动失败而不是让人干等
 const FIRST_EVENT_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_FIRST_EVENT_MS || 45000);
 // 整轮上限：Claude 干长活很正常，给宽一点，但不能无限
-const TURN_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_TURN_MS || 900000);
+const TURN_TIMEOUT_MS = Number(process.env.CLAUDE_BRIDGE_TURN_MS || 28800000);
 
 /**
  * 剥掉模型名的方括号后缀。
@@ -651,6 +652,10 @@ class ClaudeRpcClient {
     return Number(cliReported) > 0 ? Number(cliReported) : 0;
   }
 
+  async steerTurn(params) {
+    return guidance.steer(this, "claude", params);
+  }
+
   // ── 核心：一轮对话 ──────────────────────────────────
   async sendUserMessage({
     threadId,
@@ -713,9 +718,10 @@ class ClaudeRpcClient {
     // 未配置路由时原样传给 CLI；配置路由后只传首个斜杠后的裸模型名。
     const m = providerRoute ? providerRoute.bare : claudeModelId;
     if (m) args.push("--model", m);
-    if (providerRoute) {
-      args.push("--settings", JSON.stringify({ availableModels: [m], model: m }));
-    }
+    const canGuide = process.platform !== "win32" && this.env.AGENT_BRIDGE_CLI_GUIDANCE === "1";
+    const settings = providerRoute ? { availableModels: [m], model: m } : {};
+    if (canGuide) settings.hooks = guidance.claudeHooks();
+    if (providerRoute || canGuide) args.push("--settings", JSON.stringify(settings));
     if (m !== String(rawModel || "").trim() && rawModel) {
       this.log(`model "${rawModel}" → "${m}"（归一化后传给 Claude CLI）`);
     }
@@ -760,6 +766,7 @@ class ClaudeRpcClient {
     const terminate = (method, reason) => {
       if (!termination) {
         termination = { method, reason };
+        guidance.closeGuidance(this, tid, entry);
         try { child.kill("SIGTERM"); } catch {}
         killTimer = setTimeout(() => {
           try { child.kill("SIGKILL"); } catch {}
@@ -769,7 +776,7 @@ class ClaudeRpcClient {
       return closed;
     };
     const fail = (reason) => terminate("turn/failed", reason);
-    const entry = { child, turnId, cancel: () => terminate("turn/cancelled") };
+    const entry = { child, turnId, canGuide, cancel: () => terminate("turn/cancelled") };
     this.running.set(tid, entry);
     let firstTimer = setTimeout(
       () => fail(`后端 ${Math.round(FIRST_EVENT_TIMEOUT_MS / 1000)} 秒内没有任何响应，已中止。常见原因：上游不可用、模型名无效、认证过期。`),
@@ -819,6 +826,7 @@ class ClaudeRpcClient {
       stderr += stderrDecoder.end();
       clearFirst(); clearTimeout(turnTimer); clearTimeout(killTimer);
       if (this.running.get(tid) !== entry) return;
+      guidance.closeGuidance(this, tid, entry);
       this.running.delete(tid);
       for (const [id, info] of openItems) {
         const meta = typeof info === "string" ? { type: info } : info;
@@ -859,9 +867,12 @@ class ClaudeRpcClient {
   /** Claude stream-json 事件 → 桥认识的 Codex 事件。返回是否产出过正文。 */
   translate(ev, threadId, turnId, st, openItems) {
     const t = ev?.type;
+    const run = this.running.get(threadId);
+    if (run?.canGuide && run.turnId === turnId && t === "result") run.sawResult = true;
 
     if (t === "system" && ev.subtype === "init") {
       if (ev.session_id) {
+        if (run?.canGuide && run.turnId === turnId) run.guidanceSession = ev.session_id;
         st.sessionId = ev.session_id;
         this.threads.set(threadId, st);
         this.persistBackendSession(threadId, st);

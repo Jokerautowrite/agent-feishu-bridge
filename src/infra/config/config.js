@@ -141,7 +141,7 @@ function readConfig() {
     defaultCodexAccessMode: readAccessModeEnv(readCompatEnv("CODEX_IM_DEFAULT_CODEX_ACCESS_MODE")),
     activeTurnFollowUpMode: readActiveTurnFollowUpModeEnv(
       readCompatEnv("CODEX_IM_ACTIVE_TURN_FOLLOW_UP_MODE"),
-      "reject"
+      "steer"
     ),
     logLevel: normalizeLogLevel(readEnv("CODEX_IM_LOG_LEVEL")),
     feishu: {
@@ -207,7 +207,7 @@ function readConfig() {
     ),
     staleTurnTimeoutMs: readNonNegativeIntEnv(
       readCompatEnv("CODEX_IM_STALE_TURN_TIMEOUT_MS"),
-      15 * 60 * 1000
+      8 * 60 * 60 * 1000
     ),
     deliveryLedgerCli: readEnv("CODEX_IM_DELIVERY_LEDGER_CLI"),
     deliveryLedgerPath: readEnv("AGENT_HUB_DELIVERY_LEDGER"),

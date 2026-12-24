@@ -54,14 +54,24 @@ function gatewayEfforts(data, backendModels, prefix, defaultEfforts = []) {
   });
 }
 
+function isConfiguredOfficialRoute(config, model) {
+  const official = config.codexProviders?.openai;
+  return typeof model === "string" && model.startsWith("openai/")
+    && official?.chatgpt === true && Array.isArray(official.models)
+    && official.models.includes(model.slice("openai/".length));
+}
+
 function restrictModels(client, config, store) {
   if (config.modelGateway) {
     store.trackThreadModels = true;
     const { prefix, manual, url } = config.modelGateway;
     if (!prefix || !url || !Array.isArray(manual) || config.allowedModels?.length
-        || !config.defaultCodexModel?.startsWith(`${prefix}/`)) {
+        || (!config.defaultCodexModel?.startsWith(`${prefix}/`)
+          && !isConfiguredOfficialRoute(config, config.defaultCodexModel))) {
       throw new Error("Invalid gateway policy or conflicting pinned routes");
     }
+    // A new thread can use the signed-in default without any saved selection.
+    if (config.codexProviders?.openai?.chatgpt) store.defaultThreadModel = config.defaultCodexModel;
     const listBackendModels = typeof client.listModels === "function" ? client.listModels.bind(client) : null;
     client.listModels = async () => {
       const data = await discoverModels(config, store.getAvailableModelCatalog()?.models || []);

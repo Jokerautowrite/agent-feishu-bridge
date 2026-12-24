@@ -107,6 +107,53 @@ async function testStatusPanelTriggersLiveRefresh() {
   assert.equal(runtime.panelSent, true);
 }
 
+async function testOfficialMenu() {
+  const builders = require("../src/presentation/card/builders");
+  const name = "gpt-1-example";
+  const official = "openai/" + name;
+  const relay = "magpie/source/" + name;
+  const runtime = createRuntime({
+    config: {
+      defaultCodexModel: official,
+      modelGateway: { prefix: "magpie", manual: [] },
+      codexProviders: { openai: { chatgpt: true, models: [name] } },
+    },
+    listModels: async () => ({ data: [
+      { id: relay, model: relay, supportedReasoningEfforts: ["medium"] },
+      { id: official, model: official, isDefault: true, supportedReasoningEfforts: ["high"] },
+    ] }),
+  });
+  let panel, info, selected = "";
+  runtime.getBindingContext = () => ({ bindingKey: "binding", workspaceRoot: "/fixture/project" });
+  runtime.resolveReplyToMessageId = () => "local";
+  runtime.resolveWorkspaceThreadState = async () => ({ threads: [], threadId: "" });
+  runtime.resolveThreadIdForBinding = () => "";
+  runtime.describeWorkspaceStatus = () => ({ code: "idle" });
+  runtime.getCodexParamsForWorkspace = () => ({ model: selected, effort: "" });
+  runtime.buildStatusPanelCard = (value) => { panel = value; return {}; };
+  runtime.sendInteractiveCard = async () => {};
+  runtime.buildModelInfoText = builders.buildModelInfoText;
+  runtime.buildModelListText = builders.buildModelListText;
+  runtime.sendInfoCardMessage = async ({ text }) => { info = text; };
+  const msg = { chatId: "chat", messageId: "local" };
+  await showStatusPanel(runtime, msg);
+  assert.equal(panel.codexParams.model, official);
+  assert.deepEqual(panel.modelOptions, [
+    { label: "官方 · 1 Example", value: official },
+    { label: "Magpie · source/" + name, value: relay },
+  ]);
+  assert.ok(panel.effortOptions.some((o) => o.value === "high"));
+  for (const text of ["/model", "/model update"]) {
+    await handleModelCommand(runtime, { ...msg, text });
+    assert.match(info, /\*\*OpenAI 官方\*\*[\s\S]+openai\/gpt-1-example`（默认）[\s\S]+\*\*Magpie\*\*/);
+    assert.ok(info.includes(relay));
+  }
+  selected = relay;
+  await showStatusPanel(runtime, msg);
+  assert.equal(panel.codexParams.model, relay);
+  assert.ok(panel.effortOptions.some((o) => o.value === "medium"));
+}
+
 function testBareModelQueryPrefersDefaultNamespace() {
   const models = [
     { id: "deepseek/deepseek-flash", model: "deepseek/deepseek-flash", isDefault: false },
@@ -432,6 +479,40 @@ async function testGatewayModelSwitchDropsUnsupportedEffort() {
   );
 }
 
+async function testNonGatewayModelSwitchDropsUnsupportedEffort() {
+  const models = [
+    { id: "gemini-4-neon", model: "gemini-4-neon", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"], defaultReasoningEffort: "high", isDefault: true },
+    { id: "gemini-4-carbon", model: "gemini-4-carbon", supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium" },
+    { id: "gemini-helium", model: "gemini-helium", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"], defaultReasoningEffort: "medium" },
+    { id: "gemini-pro-orchestrator-neon", model: "gemini-pro-orchestrator-neon", supportedReasoningEfforts: [], defaultReasoningEffort: "" },
+  ];
+  const paramsByWorkspace = { "/proj": { model: "gemini-4-neon", effort: "xhigh" } };
+  const runtime = {
+    config: { defaultCodexModel: "gemini-4-neon", modelCatalogTtlMs: 5 * 60 * 1000 },
+    sessionStore: {
+      getAvailableModelCatalog: () => ({ models, updatedAt: new Date().toISOString() }),
+      getCodexParamsForWorkspace: (_k, root) => paramsByWorkspace[root] || { model: "", effort: "" },
+      setCodexParamsForWorkspace: (_k, root, params) => { paramsByWorkspace[root] = params; },
+    },
+    resolveReplyToMessageId: () => "msg",
+    getBindingContext: () => ({ bindingKey: "chat", workspaceRoot: "/proj" }),
+    getCodexParamsForWorkspace: (_k, root) => paramsByWorkspace[root] || { model: "", effort: "" },
+    sendInfoCardMessage: async () => {},
+    showStatusPanel: async () => {},
+    buildModelValidationErrorText: () => "",
+  };
+  await handleModelCommand(runtime, { chatId: "oc_p2p", messageId: "m1", text: "/model gemini-pro-orchestrator-neon" });
+  assert.deepEqual(paramsByWorkspace["/proj"], { model: "gemini-pro-orchestrator-neon", effort: "" });
+
+  paramsByWorkspace["/proj"] = { model: "gemini-4-neon", effort: "xhigh" };
+  await handleModelCommand(runtime, { chatId: "oc_p2p", messageId: "m2", text: "/model gemini-4-carbon" });
+  assert.deepEqual(paramsByWorkspace["/proj"], { model: "gemini-4-carbon", effort: "" });
+
+  paramsByWorkspace["/proj"] = { model: "gemini-4-neon", effort: "xhigh" };
+  await handleModelCommand(runtime, { chatId: "oc_p2p", messageId: "m3", text: "/model gemini-helium" });
+  assert.deepEqual(paramsByWorkspace["/proj"], { model: "gemini-helium", effort: "xhigh" });
+}
+
 function testImageModelsAreExcluded() {
   assert.equal(isChatModelId("5yuan/gpt-image-2"), false);
   assert.equal(isChatModelId("5yuan/gpt-image-2.6-flare-official"), false);
@@ -446,6 +527,7 @@ async function main() {
   await testStaleCacheRefreshesLive();
   await testFailureFallsBackToCache();
   await testStatusPanelTriggersLiveRefresh();
+  await testOfficialMenu();
   testBareModelQueryPrefersDefaultNamespace();
   await testProviderRouterUsesLiveProviderCatalog();
   await testMagpieQualifiedIdsAreNotPrefixedTwice();
@@ -454,6 +536,7 @@ async function main() {
   testReconcileFallsBackToBackendDefaultWhenModelVanished();
   testReconcileLeavesValidSelectionsAlone();
   await testGatewayModelSwitchDropsUnsupportedEffort();
+  await testNonGatewayModelSwitchDropsUnsupportedEffort();
   testImageModelsAreExcluded();
   console.log("model catalog refresh fixtures ok");
 }

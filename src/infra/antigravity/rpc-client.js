@@ -5,6 +5,7 @@ const path = require("path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { GeminiRpcClient } = require("../gemini/rpc-client");
+const guidance = require("../cli-guidance");
 const { splitCacheUsage } = require("../../shared/cache-usage");
 const exec = promisify(execFile);
 
@@ -126,17 +127,27 @@ function buildAntigravityUsage(rawUsage, liveContextOverride = 0) {
 class AntigravityRpcClient extends GeminiRpcClient {
   constructor(options = {}) {
     const env = { ...(options.env || process.env) };
+    const canGuide = process.platform !== "win32" && env.AGENT_BRIDGE_CLI_GUIDANCE === "1";
     const command = options.command || env.AGENT_BRIDGE_ANTIGRAVITY_COMMAND || "agy";
     const privateAdminOnly = /^(1|true|yes|on)$/i.test((env.AGENT_BRIDGE_PRIVATE_ADMIN_ONLY || "").trim());
     const model = options.model || env.AGENT_BRIDGE_DEFAULT_CODEX_MODEL || "";
     const effort = env.AGENT_BRIDGE_DEFAULT_CODEX_EFFORT || "";
     const readOnlyAllowDirs = String(env.AGENT_BRIDGE_ANTIGRAVITY_READONLY_ALLOW_DIRS || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const turnTimeoutMs = options.turnTimeoutMs ?? env.AGENT_BRIDGE_ANTIGRAVITY_TURN_TIMEOUT_MS ?? env.AGENT_BRIDGE_TURN_TIMEOUT_MS;
+    const firstEventTimeoutMs = options.firstEventTimeoutMs ?? env.AGENT_BRIDGE_ANTIGRAVITY_FIRST_EVENT_TIMEOUT_MS ?? env.AGENT_BRIDGE_FIRST_EVENT_TIMEOUT_MS;
     // Tool processes don't need the Feishu bot credentials or other bridge settings.
     for (const key of Object.keys(env)) {
       if (/^(FEISHU_|LARK_|AGENT_BRIDGE_|CODEX_IM_)/.test(key)) delete env[key];
     }
-    super({ ...options, command, env });
+    super({
+      ...options,
+      command,
+      env,
+      ...(turnTimeoutMs !== undefined ? { turnTimeoutMs } : {}),
+      ...(firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs } : {}),
+    });
     this.cliName = "Antigravity";
+    this.canGuide = canGuide;
     this.privateAdminOnly = privateAdminOnly;
     this.model = model;
     this.defaultEffort = effort;
@@ -182,13 +193,19 @@ class AntigravityRpcClient extends GeminiRpcClient {
     return response;
   }
 
+  async steerTurn(params) {
+    return guidance.steer(this, "antigravity", params);
+  }
+
   async sendUserMessage(params = {}) {
     if (!this.catalog.length) await this.listModels();
     const id = params.model || this.model;
     const entry = id && id !== "default" ? this.catalog.find((m) => m.id === id) : this.catalog.find((m) => m.isDefault);
     if (!entry) throw new Error("Antigravity CLI: unknown model, refresh /model");
     const effort = params.effort || (entry.isDefault && this.defaultEffort) || entry.defaultReasoningEffort;
-    const variant = entry.variants.get(effort) || (!params.effort ? entry.variants.get(entry.defaultReasoningEffort) : undefined);
+    const variant = !entry.supportedReasoningEfforts.length && entry.variants.has("")
+      ? entry.variants.get("")
+      : entry.variants.get(effort) || (!params.effort ? entry.variants.get(entry.defaultReasoningEffort) : undefined);
     if (!variant) throw new Error("Antigravity CLI: unsupported effort for this model");
     const state = this.threads.get(params.threadId);
     if (state && params.workspaceRoot && path.resolve(state.cwd) !== path.resolve(params.workspaceRoot)) {
@@ -232,6 +249,7 @@ class AntigravityRpcClient extends GeminiRpcClient {
         return;
       }
       run.state.sessionId = id;
+      if (this.canGuide) run.guidanceSession = id;
       run.state.updatedAt = Date.now();
     } else if (event?.event === "step_update") {
       const step = event.step_update;
@@ -288,8 +306,20 @@ class AntigravityRpcClient extends GeminiRpcClient {
     }
   }
 
+  failRun(run, message) {
+    guidance.closeGuidance(this, run.threadId, run);
+    super.failRun(run, message);
+  }
+
+  async interrupt(threadId, expectedTurnId = "") {
+    const run = this.running.get(threadId);
+    if (run && (!expectedTurnId || run.turnId === expectedTurnId)) guidance.closeGuidance(this, threadId, run);
+    return super.interrupt(threadId, expectedTurnId);
+  }
+
   finishRun(run, code, signal) {
     if (run.settled) return;
+    guidance.closeGuidance(this, run.threadId, run);
     if (run.buffer.trim()) this.handleStdout(run, "\n");
     if (!run.sawResult || code !== 0) run.streamError ||= "Antigravity CLI 未正常完成，请检查登录状态和模型可用性。";
     super.finishRun(run, code, signal);

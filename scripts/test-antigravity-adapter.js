@@ -12,9 +12,9 @@ else main().catch((err) => { console.error(err); process.exitCode = 1; });
 function runFake() {
   const args = process.argv.slice(3);
   const arg = (name) => args.includes(name) && args[args.indexOf(name) + 1];
-  assert(!process.env.FEISHU_APP_SECRET && !process.env.AGENT_BRIDGE_ENV_FILE);
+  assert(!process.env.FEISHU_APP_SECRET && !process.env.AGENT_BRIDGE_ENV_FILE && !process.env.AGENT_BRIDGE_ANTIGRAVITY_TURN_TIMEOUT_MS);
   if (args.includes("--version")) return console.log("1.5.test");
-  if (args.includes("models")) return console.log("test-high\tTest (High)\ntest-medium\tTest (Medium)\nother-low\tOther (Low)");
+  if (args.includes("models")) return console.log("test-high\tTest (High)\ntest-medium\tTest (Medium)\nother-low\tOther (Low)\norch-neon\tOrchestrator (Neon)");
   const prompt = arg("--print");
   assert.equal(arg("--output-format"), "stream-json");
   assert(args.includes("--disable-slash-commands"));
@@ -27,7 +27,7 @@ function runFake() {
   } else {
     assert.equal(args.includes("--settings"), false);
   }
-  assert.equal(arg("--model"), prompt === "resume" ? "test-high" : "test-medium");
+  assert.equal(arg("--model"), prompt === "orchestrator" ? "orch-neon" : prompt === "resume" ? "test-high" : "test-medium");
   assert.equal(arg("--conversation"), prompt === "resume" ? "native-id" : false);
   const emit = (x) => console.log(JSON.stringify(x));
   emit({ event: "init", conversation_id: "native-id" });
@@ -65,10 +65,29 @@ async function main() {
   const runtime = { backend: "antigravity", resolveChatType: () => "p2p" };
   assert(compactPrivateCard(runtime, { chatId: "chat" }) && !privateTasks(runtime, "chat"));
   assert.equal(resolveAgentMeta("antigravity").name, "Antigravity CLI");
+  const defaultTimeoutClient = new Client({
+    command: process.execPath, commandArgs: [__filename, "fake"],
+    env: { ...process.env, AGENT_BRIDGE_DEFAULT_CODEX_MODEL: "test", FEISHU_APP_SECRET: "dummy", AGENT_BRIDGE_ENV_FILE: "dummy" },
+  });
+  assert.equal(defaultTimeoutClient.turnTimeoutMs, 8 * 60 * 60 * 1000);
+  const envTimeoutClient = new Client({
+    command: process.execPath, commandArgs: [__filename, "fake"],
+    env: {
+      ...process.env,
+      AGENT_BRIDGE_DEFAULT_CODEX_MODEL: "test",
+      AGENT_BRIDGE_ANTIGRAVITY_TURN_TIMEOUT_MS: "2700000",
+      AGENT_BRIDGE_ANTIGRAVITY_FIRST_EVENT_TIMEOUT_MS: "90000",
+      FEISHU_APP_SECRET: "dummy",
+      AGENT_BRIDGE_ENV_FILE: "dummy",
+    },
+  });
+  assert.equal(envTimeoutClient.turnTimeoutMs, 2700000);
+  assert.equal(envTimeoutClient.firstEventTimeoutMs, 90000);
+  assert.equal("AGENT_BRIDGE_ANTIGRAVITY_TURN_TIMEOUT_MS" in envTimeoutClient.env, false);
   let client = create();
   await client.initialize();
   const { data } = await client.listModels();
-  assert.deepEqual(data.map((m) => m.supportedReasoningEfforts), [["medium", "high"], ["low"]]);
+  assert.deepEqual(data.map((m) => m.supportedReasoningEfforts), [["medium", "high"], ["low"], []]);
   await assert.rejects(create("high", "unlisted").initialize(), /configured model unavailable/);
   const { data: configured } = await create("high").listModels();
   assert.equal(configured.find((m) => m.isDefault).defaultReasoningEffort, "high");
@@ -100,6 +119,7 @@ async function main() {
   client = originalClient;
   const threadId = (await client.startThread()).threadId;
   await assert.rejects(client.sendUserMessage({ threadId, text: "deny", effort: "max" }), /unsupported effort/);
+  await turn((await client.startThread()).threadId, "orchestrator", "turn/completed", { model: "orch-neon", effort: "xhigh" });
   async function turn(id, text, expected, extra = {}) {
     const events = [];
     let done;

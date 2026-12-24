@@ -353,8 +353,10 @@ async function showStatusPanel(runtime, normalized, { replyToMessageId, updateMe
     : threads.slice(0, 3);
   const status = runtime.describeWorkspaceStatus(threadId);
   const codexParams = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
-  const modelOptions = buildModelSelectOptions(availableModels);
-  const effortOptions = buildEffortSelectOptions(availableModels, codexParams?.model || "");
+  const modelOptions = buildModelSelectOptions(availableModels, runtime.config);
+  const panelParams = !codexParams?.model && runtime.config?.codexProviders?.openai?.chatgpt
+    ? { ...codexParams, model: runtime.config.defaultCodexModel } : codexParams;
+  const effortOptions = buildEffortSelectOptions(availableModels, panelParams?.model || "");
   const quickCommandOptions = [
     { label: "📖 /help 帮助", value: "/help" },
     { label: "🗑️ 清空上下文", value: "/clear" },
@@ -366,7 +368,7 @@ async function showStatusPanel(runtime, normalized, { replyToMessageId, updateMe
     updateMessageId: updateMessageId || normalized.updateMessageId || "",
     card: runtime.buildStatusPanelCard({
       workspaceRoot,
-      codexParams,
+      codexParams: panelParams,
       modelOptions,
       effortOptions,
       threadId,
@@ -594,15 +596,19 @@ async function handleModelCommand(runtime, normalized) {
   const { bindingKey, workspaceRoot } = workspaceContext;
 
   const rawModel = extractModelValue(normalized.text);
+  const routePrefix = runtime.config?.codexProviders?.openai?.chatgpt
+    ? runtime.config.modelGateway?.prefix : "";
   if (!rawModel) {
     const current = runtime.getCodexParamsForWorkspace(bindingKey, workspaceRoot);
+    const params = routePrefix && !current?.model
+      ? { ...current, model: runtime.config.defaultCodexModel } : current;
     const availableModelsResult = await loadAvailableModels(runtime, {
       forceRefresh: false,
     });
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: runtime.buildModelInfoText(workspaceRoot, current, availableModelsResult),
+      text: runtime.buildModelInfoText(workspaceRoot, params, { ...availableModelsResult, routePrefix }),
     });
     return;
   }
@@ -615,7 +621,7 @@ async function handleModelCommand(runtime, normalized) {
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: runtime.buildModelListText(workspaceRoot, availableModelsResult, {
+      text: runtime.buildModelListText(workspaceRoot, { ...availableModelsResult, routePrefix }, {
         refreshed: true,
       }),
     });
@@ -647,7 +653,7 @@ async function handleModelCommand(runtime, normalized) {
   // magpie 网关模型没有 variant）：只保留新模型声明支持的强度，否则清空，
   // 免得界面显示一个发出去会被后端忽略的强度。
   const resolvedEntry = availableModelsResult.models.find((item) => item.model === resolvedModel);
-  const nextEffort = runtime.config?.modelGateway
+  const nextEffort = runtime.config?.modelGateway || Array.isArray(resolvedEntry?.supportedReasoningEfforts)
     ? resolveRequestedEffort(resolvedEntry, current.effort || "")
     : (current.effort || "");
   const params = { model: resolvedModel, effort: nextEffort };
@@ -677,7 +683,7 @@ async function handleModelCommand(runtime, normalized) {
   await runtime.showStatusPanel(normalized, {
     replyToMessageId: normalized.messageId,
     updateMessageId: normalized.updateMessageId || (normalized.fromCard ? normalized.messageId : ""),
-    noticeText: `已设置模型：${resolvedModel}${fresh ? "（已为新供应商创建独立线程）" : ""}`,
+    noticeText: `已设置模型：${routeLabel(resolvedModel, runtime.config)}${fresh ? "（已为新供应商创建独立线程）" : ""}`,
   });
 }
 
@@ -1271,16 +1277,36 @@ function resolveRequestedEffort(modelEntry, rawEffort) {
   return "";
 }
 
-function buildModelSelectOptions(models) {
+function routeLabel(model, config) {
+  if (!config?.codexProviders?.openai?.chatgpt) return model;
+  if (model.startsWith("openai/")) {
+    const name = model.slice(7).replace(/^gpt-([0-9.]+)-([a-z])/, (_, version, initial) =>
+      `${version} ${initial.toUpperCase()}`);
+    return `官方 · ${name}`;
+  }
+  const prefix = config.modelGateway?.prefix;
+  if (prefix && model.startsWith(`${prefix}/`)) {
+    const gateway = prefix === "magpie" ? "Magpie" : prefix;
+    return `${gateway} · ${model.slice(prefix.length + 1)}`;
+  }
+  return model;
+}
+
+function buildModelSelectOptions(models, config) {
   if (!Array.isArray(models) || !models.length) {
     return [];
   }
   return models
     .map((item) => normalizeText(item?.model))
     .filter(Boolean)
+    .sort((a, b) => {
+      if (!config?.codexProviders?.openai?.chatgpt) return 0;
+      const rank = (id) => id === config.defaultCodexModel ? 0 : id.startsWith("openai/") ? 1 : 2;
+      return rank(a) - rank(b);
+    })
     .slice(0, 100)
     .map((model) => ({
-      label: model,
+      label: routeLabel(model, config),
       value: model,
     }));
 }

@@ -156,5 +156,99 @@ const { loadAvailableModels } = require("../src/domain/workspace/workspace-servi
     assert.deepEqual(ttl.models[1].supportedReasoningEfforts, ["low", "high", "max"]);
   }
 
+  // A ChatGPT subscription is local to this bot. Never collapse same-name routes.
+  {
+    const { buildProviderSpawnArgs, normalizeProviders } = require("../src/infra/codex/provider-router");
+    const { directModels } = require("../src/shared/direct-models");
+    const { policyCatalog } = require("../src/shared/model-policy");
+    const openai = { chatgpt: true, models: ["example"], modelCatalogFile: "/tmp/example.json" };
+    const providers = { gateway: { baseURL: "https://example.invalid", models: ["relay/example"] }, openai };
+    const cfg = { codexProviders: providers, defaultCodexModel: "gateway/relay/example",
+      modelGateway: { prefix: "gateway", manual: [], url: "https://example.invalid/models" } };
+    const store = { getAvailableModelCatalog: () => ({ models: [{ model: "openai/example" }] }) };
+    const routes = policyCatalog(store, cfg).models;
+    assert.deepEqual(routes.map(m => m.model), [cfg.defaultCodexModel, "openai/example"]);
+    assert.deepEqual(routes.map(m => m.isDefault), [true, false]);
+    const sameNameConfig = {
+      ...cfg,
+      codexProviders: {
+        ...providers,
+        mirror: { baseURL: "https://mirror.example.invalid", models: ["example"] },
+      },
+      modelGateway: { ...cfg.modelGateway, manual: ["mirror/example"] },
+    };
+    assert.deepEqual(policyCatalog(store, sameNameConfig).models.map((m) => m.model),
+      [cfg.defaultCodexModel, "mirror/example", "openai/example"]);
+    assert.deepEqual(policyCatalog(store, { ...cfg, codexProviders: null }).models.map(m => m.model),
+      [cfg.defaultCodexModel]);
+    assert.throws(() => normalizeProviders({ openai: { ...openai, apiKeyEnv: "OTHER_KEY" } }), /Invalid/);
+    const args = buildProviderSpawnArgs("openai", openai).join(" ");
+    assert.match(args, /model_provider="openai"/);
+    assert.doesNotMatch(args, /model_providers\.|base_url|auth\./);
+    const r = new CodexProviderRouter({ providers, defaultModel: cfg.defaultCodexModel });
+    restrictModels(r, cfg, store);
+    const calls = [];
+    r.ensureClient = async (provider) => ({
+      startThread: async ({ model }) => {
+        calls.push([provider, model]);
+        return { result: { thread: { id: provider } } };
+      },
+    });
+    await r.startThread({ model: "openai/example" });
+    await assert.rejects(r.sendUserMessage({ threadId: "openai", model: cfg.defaultCodexModel }), /另一条线路/);
+    await assert.rejects(r.startThread({ model: "openai/unknown" }), /路由/);
+    await r.startThread({ model: cfg.defaultCodexModel });
+    assert.deepEqual(calls, [["openai", "example"], ["gateway", "relay/example"]]);
+
+    // Official default must coexist with selectable gateway routes. Similar names,
+    // unregistered providers, disabled providers and unlisted official models stay out.
+    const officialDefault = {
+      ...cfg,
+      defaultCodexModel: "openai/example",
+      modelGateway: {
+        ...cfg.modelGateway,
+        manual: [
+          "gateway/relay/example",
+          "openai/example",
+          "openai/example-preview",
+          "unknown/hidden",
+          "disabled/not-in-provider-list",
+        ],
+      },
+    };
+    const officialStore = { getAvailableModelCatalog: () => ({ models: [
+      { model: "gateway/relay/example" },
+      { model: "openai/example-preview" },
+    ] }) };
+    const officialRoutes = policyCatalog(officialStore, officialDefault).models.map((m) => m.model);
+    assert.deepEqual(officialRoutes, ["gateway/relay/example", "openai/example"]);
+    assert.throws(() => restrictModels({}, {
+      ...officialDefault,
+      defaultCodexModel: "openai/example-preview",
+    }, officialStore), /Invalid gateway policy/);
+
+    const officialRouter = new CodexProviderRouter({ providers, defaultProvider: "openai", defaultModel: "openai/example" });
+    restrictModels(officialRouter, officialDefault, officialStore);
+    const accepted = [];
+    // Exercise the policy wrapper with configured route names and a stub backend.
+    officialRouter.ensureClient = async (provider) => ({ startThread: async ({ model }) => accepted.push([provider, model]) });
+    await officialRouter.startThread();
+    await officialRouter.startThread({ model: "openai/example" });
+    await officialRouter.startThread({ model: "gateway/relay/example" });
+    await assert.rejects(officialRouter.startThread({ model: "openai/example-preview" }), /路由/);
+    assert.deepEqual(accepted, [["openai", "example"], ["openai", "example"], ["gateway", "relay/example"]]);
+
+    // An absent official config cannot bless openai routes. A bridge without
+    // multi-provider config keeps the historical manual-route behavior.
+    const noOfficial = { ...cfg, codexProviders: { gateway: providers.gateway },
+      modelGateway: { ...cfg.modelGateway, manual: ["openai/example", "ghost/model"] } };
+    assert.deepEqual(directModels(noOfficial, []).map((m) => m.model), [cfg.defaultCodexModel]);
+    assert.deepEqual(directModels({ ...noOfficial, codexProviders: {} }, []).map((m) => m.model),
+      [cfg.defaultCodexModel]);
+    const legacyManual = { ...noOfficial, codexProviders: null };
+    assert.deepEqual(directModels(legacyManual, []).map((m) => m.model),
+      [cfg.defaultCodexModel, "openai/example", "ghost/model"]);
+  }
+
   console.log("model policy: PASS");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

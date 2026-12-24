@@ -39,7 +39,8 @@ class CodexProviderRouter {
     // names can only reuse a configured destination, never an old endpoint.
     this.resumeAliases = new Map();
     for (const [alias, target] of Object.entries(resumeAliases || {})) {
-      if (!PROVIDER_NAME_RE.test(alias) || alias in this.providers || !this.providerNames.includes(target)) {
+      if (!PROVIDER_NAME_RE.test(alias) || alias in this.providers || !this.providerNames.includes(target)
+          || this.providers[target]?.chatgpt) {
         throw new Error("Invalid provider resume alias");
       }
       this.resumeAliases.set(alias, target);
@@ -60,6 +61,7 @@ class CodexProviderRouter {
     );
     this.clientOptions = clientOptions;
     this.clients = new Map();
+    this.connecting = new Map();
     this.listeners = new Set();
     this.threadProvider = new Map();
     this.requestProvider = new Map();
@@ -94,12 +96,31 @@ class CodexProviderRouter {
   async ensureClient(provider) {
     const name = this.providerNames.includes(provider) || this.resumeAliases.has(provider)
       ? provider : this.defaultProvider;
+    if (this.connecting.has(name)) return this.connecting.get(name);
     if (this.clients.has(name)) {
       return this.clients.get(name);
     }
+    const ready = this.connectClient(name).finally(() => this.connecting.delete(name));
+    this.connecting.set(name, ready);
+    return ready;
+  }
+
+  async connectClient(name) {
     const spec = this.providers[this.resumeAliases.get(name) || name];
+    const overrides = {};
+    if (spec.chatgpt) {
+      // The built-in provider must use its own local process and Codex sign-in.
+      overrides.endpoint = "";
+      overrides.appServerProfile = "";
+      overrides.env = { ...(this.clientOptions.env || process.env) };
+      for (const key of ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+        ...Object.values(this.providers).map((p) => p.apiKeyEnv).filter(Boolean)]) {
+        delete overrides.env[key];
+      }
+    }
     const client = new CodexRpcClient({
       ...this.clientOptions,
+      ...overrides,
       modelDisplayPrefix: "",
       extraModels: [],
       spawnArgs: buildProviderSpawnArgs(name, spec),
@@ -115,7 +136,16 @@ class CodexProviderRouter {
     try {
       await client.connect();
       await client.initialize();
+      if (spec.chatgpt) {
+        const account = await client.sendRequest("account/read", {});
+        if (account.result?.account?.type !== "chatgpt") {
+          throw new Error("官方号未登录，请先登录 ChatGPT，或选择自有中转。");
+        }
+      }
     } catch (error) {
+      const child = client.child;
+      client.child = null;
+      child?.kill();
       this.clients.delete(name);
       throw error;
     }
@@ -150,6 +180,10 @@ class CodexProviderRouter {
 
   resolveSelection(model) {
     const normalized = normalizeNonEmptyString(model) || this.defaultModel;
+    if (this.providers.openai?.chatgpt && normalized.startsWith("openai/")
+        && !this.providers.openai.models.includes(normalized.slice(7))) {
+      throw new Error("官方模型不可用，请刷新模型列表。");
+    }
     if (normalized) {
       const slash = normalized.indexOf("/");
       if (slash > 0) {
@@ -227,6 +261,10 @@ class CodexProviderRouter {
   async sendUserMessage(payload = {}) {
     const { threadId, model = null, ...rest } = payload;
     const selection = this.providerForThread(threadId, model);
+    const owner = this.threadProvider.get(threadId);
+    if (owner && owner !== selection.provider && (this.providers[owner]?.chatgpt || this.providers[selection.provider]?.chatgpt)) {
+      throw new Error("当前线程属于另一条线路，请重新选择模型。");
+    }
     const client = await this.ensureClient(selection.provider);
     const bareModel = selection.model;
     const response = await client.sendUserMessage({
@@ -243,7 +281,8 @@ class CodexProviderRouter {
   async steerTurn(payload = {}) {
     const { threadId, model = null, ...rest } = payload;
     const selection = this.providerForThread(threadId, model);
-    const client = await this.ensureClient(selection.provider);
+    // A policy default must not move an in-flight turn to a different provider.
+    const client = await this.ensureClient(this.threadProvider.get(threadId) || selection.provider);
     return client.steerTurn({
       threadId,
       model: selection.model || null,
@@ -286,6 +325,11 @@ class CodexProviderRouter {
     const catalogs = await Promise.all(
       Object.entries(this.providers).map(async ([provider, spec]) => {
         const fallback = buildConfiguredCatalog(provider, spec.models, defaultQualified);
+        if (spec.chatgpt) {
+          const catalog = JSON.parse(fs.readFileSync(spec.modelCatalogFile, "utf8"));
+          return catalog.models.filter((m) => m.visibility === "list" && spec.models.includes(m.slug))
+            .map((m) => normalizeDiscoveredModel(provider, { ...m, id: m.slug }, defaultQualified));
+        }
         try {
           const live = await fetchProviderCatalog({
             fetchImpl: this.fetchImpl,
@@ -296,7 +340,8 @@ class CodexProviderRouter {
           });
           const routable = provider === "magpie"
             ? live.filter(({ model }) => model.startsWith("magpie/")
-              || this.providers[model.split("/")[0]] || this.isMagpieRoute(model))
+              || (!this.providers[model.split("/")[0]]?.chatgpt
+                && (this.providers[model.split("/")[0]] || this.isMagpieRoute(model))))
             : live;
           if (routable.length) {
             return routable;
@@ -330,9 +375,9 @@ class CodexProviderRouter {
 
   async restartSpawn(options = {}) {
     const tasks = [];
-    for (const client of this.clients.values()) {
+    for (const [provider, client] of this.clients) {
       tasks.push(
-        client.restartSpawn(options).catch((error) => {
+        client.restartSpawn(this.providers[provider]?.chatgpt ? { ...options, appServerProfile: "" } : options).catch((error) => {
           console.error(`[codex-im] provider router restart failed: ${formatError(error)}`);
         })
       );
@@ -360,6 +405,10 @@ function buildProviderSpawnArgs(name, spec) {
     throw new Error(`invalid provider name "${name}" (allowed: letters, digits, _ and -)`);
   }
   const baseURL = normalizeNonEmptyString(spec.baseURL || spec.base_url);
+  if (spec.chatgpt && name === "openai") {
+    return ["-c", 'model_provider="openai"', "-c", `model=${tomlString(spec.models[0])}`,
+      "-c", `model_catalog_json=${tomlString(spec.modelCatalogFile)}`];
+  }
   const wireApi = normalizeNonEmptyString(spec.wireApi || spec.wire_api) || "responses";
   const args = [
     "-c", `model_provider=${tomlString(name)}`,
@@ -393,6 +442,15 @@ function normalizeProviders(providers) {
       ? spec.models.map((item) => normalizeNonEmptyString(item)).filter(Boolean)
       : [];
     const baseURL = normalizeNonEmptyString(spec.baseURL || spec.base_url);
+    if (spec.chatgpt === true) {
+      const modelCatalogFile = normalizeNonEmptyString(spec.modelCatalogFile);
+      if (name !== "openai" || baseURL || spec.apiKeyEnv || spec.apiKeyFile || spec.api_key_env || spec.api_key_file
+          || !modelCatalogFile || !models.length || models.some((m) => !/^[a-zA-Z0-9][\w.-]*$/.test(m))) {
+        throw new Error("Invalid built-in ChatGPT provider configuration");
+      }
+      out[name] = { chatgpt: true, modelCatalogFile, models };
+      continue;
+    }
     if (!PROVIDER_NAME_RE.test(name) || !baseURL || !models.length) {
       continue;
     }

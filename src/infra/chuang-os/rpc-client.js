@@ -80,17 +80,29 @@ function normalizeModelListResponse(response) {
 function buildInputItems(text, attachments = []) {
   const items = [];
   const body = nonEmptyString(text);
-  const paths = (Array.isArray(attachments) ? attachments : [])
-    .map((item) => nonEmptyString(item?.filePath || item?.path))
-    .filter(Boolean);
+  const list = Array.isArray(attachments) ? attachments : [];
+  const nativeImages = [];
+  const fallbackPaths = [];
+  for (const item of list) {
+    const filePath = nonEmptyString(item?.filePath || item?.path);
+    if (!filePath) continue;
+    if (item?.kind === "image" && item?.imageMode !== "path") {
+      nativeImages.push(filePath);
+    } else {
+      fallbackPaths.push(filePath);
+    }
+  }
 
   if (body) {
     items.push({ type: "text", text: body });
   }
-  if (paths.length) {
+  for (const filePath of nativeImages) {
+    items.push({ type: "localImage", path: filePath });
+  }
+  if (fallbackPaths.length) {
     items.push({
       type: "text",
-      text: `[附件]\n${paths.map((p) => JSON.stringify(p)).join("\n")}`,
+      text: `[附件]\n${fallbackPaths.map((p) => JSON.stringify(p)).join("\n")}`,
     });
   }
   return items;

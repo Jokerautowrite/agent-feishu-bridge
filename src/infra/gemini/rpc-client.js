@@ -9,7 +9,7 @@ const { StringDecoder } = require("string_decoder");
 
 const DEFAULT_COMMAND = "gemini";
 const DEFAULT_FIRST_EVENT_TIMEOUT_MS = 45000;
-const DEFAULT_TURN_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_TURN_TIMEOUT_MS = 8 * 60 * 60 * 1000;
 
 class GeminiRpcClient {
   constructor(options = {}) {
@@ -25,8 +25,18 @@ class GeminiRpcClient {
     this.commandArgs = Array.isArray(options.commandArgs) ? [...options.commandArgs] : [];
     this.defaultCwd = normalizeString(options.cwd || options.workspaceRoot) || process.cwd();
     this.model = normalizeModel(options.model || this.env.GEMINI_MODEL);
-    this.firstEventTimeoutMs = positiveNumber(options.firstEventTimeoutMs, DEFAULT_FIRST_EVENT_TIMEOUT_MS);
-    this.turnTimeoutMs = positiveNumber(options.turnTimeoutMs, DEFAULT_TURN_TIMEOUT_MS);
+    this.firstEventTimeoutMs = positiveNumber(
+      options.firstEventTimeoutMs
+      ?? this.env.AGENT_BRIDGE_GEMINI_FIRST_EVENT_TIMEOUT_MS
+      ?? this.env.AGENT_BRIDGE_FIRST_EVENT_TIMEOUT_MS,
+      DEFAULT_FIRST_EVENT_TIMEOUT_MS
+    );
+    this.turnTimeoutMs = positiveNumber(
+      options.turnTimeoutMs
+      ?? this.env.AGENT_BRIDGE_GEMINI_TURN_TIMEOUT_MS
+      ?? this.env.AGENT_BRIDGE_TURN_TIMEOUT_MS,
+      DEFAULT_TURN_TIMEOUT_MS
+    );
     this.probeTimeoutMs = positiveNumber(options.probeTimeoutMs, 5000);
     this.spawnImpl = options.spawnImpl || spawn;
     this.platform = options.platform || process.platform;

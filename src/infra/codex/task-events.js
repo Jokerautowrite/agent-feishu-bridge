@@ -3,6 +3,7 @@ function cleanStep(step) {
 }
 
 const KNOWN_TOOL_LABELS = {
+  shell: "执行命令",
   read: "查看文件", read_file: "查看文件", view_file: "查看文件",
   view_file_outline: "查看文件结构", view_code_item: "查看代码定义",
   grep: "搜索代码", grep_search: "搜索代码",

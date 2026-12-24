@@ -59,7 +59,22 @@ function directModels(config, entries, { live = false, bootstrap = true } = {}) 
       ids.add(config.defaultCodexModel);
     }
   }
-  for (const id of manual) if (validId(id)) ids.add(id);
+  // Shared manual entries may belong to a different bot. Keep only local routes.
+  const providers = config.codexProviders;
+  for (const id of manual) {
+    if (!validId(id)) continue;
+    if (providers) {
+      const [provider, ...parts] = id.split("/");
+      const models = providers[provider]?.models;
+      if (!Array.isArray(models) || !models.includes(parts.join("/"))) continue;
+    }
+    ids.add(id);
+  }
+  // Local sign-in routes are opt-in per bot, never supplied by the shared gateway.
+  const official = config.codexProviders?.openai;
+  if (official?.chatgpt === true && Array.isArray(official.models)) {
+    for (const model of official.models) ids.add(`openai/${model}`);
+  }
   const known = metaIndex(entries);
   return [...ids].map((id) => ({
     ...knownMeta(known.get(id)),
