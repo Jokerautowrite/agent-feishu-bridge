@@ -11,7 +11,8 @@
  *   入：turn/started · item/agentMessage/delta · item/started · item/completed
  *       · turn/completed · turn/failed · turn/cancelled · thread/tokenUsage/updated
  *
- * opencode serve 实际接口：
+ * v2: native-v2.js handles /api/session, /prompt, /event and durable replies.
+ * Legacy opencode serve 接口：
  *   POST /session                    → 建会话 {id}
  *   GET  /session                    → 会话列表（含 tokens/model/directory）
  *   POST /session/{id}/message       → 发消息 {parts:[{type:"text",text}]}
@@ -27,6 +28,7 @@
  *   session.status (type=idle)              → turn/completed
  *   POST 响应 info.tokens                    → thread/tokenUsage/updated
  */
+const { NativeV2 } = require("./native-v2");
 const { randomUUID } = require("crypto");
 const os = require("os");
 const { splitCacheUsage } = require("../../shared/cache-usage");
@@ -241,6 +243,7 @@ class OpencodeRpcClient {
     this.sseReady = new Promise((resolve) => { this.sseReadyResolve = resolve; });
     this.configCache = null;          // opencode /config 缓存
     this.configFetched = false;       // 是否已拉过 /config
+    this.catalogDefault = splitQualifiedModelId(opts.defaultCodexModel);
     this.providerCatalogCache = new Map(); // providerId -> Map(modelId -> { displayName, contextWindow }) 动态目录
   }
 
@@ -249,6 +252,12 @@ class OpencodeRpcClient {
     this.log("connecting to opencode serve");
     await this.ping();
     this.connected = true;
+    if (this.v2) {
+      this.sseLoopStarted = true;
+      await this.subscribeDirectory("");
+      console.log("[opencode-im] OpenCode native v2 API connected");
+      return true;
+    }
     // 探测 serve 根目录：session 列表第一条的 directory 就是 serve 启动目录。
     // 用它作为根订阅的 key，避免 "" 和具体路径两套订阅收到同一事件（重复）。
     try {
@@ -293,7 +302,7 @@ class OpencodeRpcClient {
    * ?directory= 的订阅里出现。已订阅的目录直接复用。
    */
   async subscribeDirectory(directory, opts = {}) {
-    const key = String(directory || "");
+    const key = this.v2 ? "" : String(directory || "");
     if (this.sseSubs.has(key)) {
       return this.sseSubs.get(key);
     }
@@ -328,14 +337,15 @@ class OpencodeRpcClient {
     // 异步建立连接并迭代
     (async () => {
       try {
-        const client = sdk.createOpencodeClient({ baseUrl: this.serverUrl, headers: buildAuthHeaders() });
+        const client = !this.v2 && sdk.createOpencodeClient({ baseUrl: this.serverUrl, headers: buildAuthHeaders() });
         const params = key ? { directory: key } : undefined;
         // 显式限制 SDK 内部重试次数，避免 while(true) 无限退避屏蔽外层重连与 grace fail
-        const events = await client.event.subscribe(params, {
+        const options = {
           signal: controller.signal,
           sseMaxRetryAttempts: this.sseMaxRetryAttempts,
           sseSleepFn: (ms) => this._sseSleep(ms, controller.signal),
-        });
+        };
+        const events = this.v2 ? await this.v2.events(options) : await client.event.subscribe(params, options);
         let streamActive = false;
         for await (const ev of events.stream) {
           if (sub.stop || this.sseStopped) break;
@@ -351,7 +361,8 @@ class OpencodeRpcClient {
               r();
             }
           }
-          this.handleSseEvent(ev);
+          if (this.v2) this.v2.handle(ev);
+          else this.handleSseEvent(ev);
         }
         // SSE 流非正常结束：serve 可能 reset 了长连接。先触发重连，
         // 给一个 grace 期（默认 20s）等 idle 事件回来；期间若重连成功且收到
@@ -396,6 +407,7 @@ class OpencodeRpcClient {
   }
 
   scheduleGraceFail(directory, reason) {
+    if (this.v2) return; // Native turns reconcile against durable message history.
     const key = String(directory || "");
     if (!this._graceTimers) this._graceTimers = new Map();
     if (this._graceTimers.has(key)) return;
@@ -437,8 +449,20 @@ class OpencodeRpcClient {
   }
 
   async ping() {
+    // A v2 server serves the web UI (HTTP 200 HTML) at legacy API paths.
+    const probe = await fetch(`${this.serverUrl.replace(/\/$/, "")}/api/session?limit=1`, {
+      headers: buildAuthHeaders(), redirect: "error", signal: AbortSignal.timeout(5000),
+    });
+    if (probe.ok && probe.headers.get("content-type")?.includes("application/json")) {
+      if (!Array.isArray((await probe.json())?.data)) throw Error("Invalid OpenCode v2 session list");
+      this.v2 ||= new NativeV2(this, buildAuthHeaders);
+      return;
+    }
+    await probe.body?.cancel();
+    if (this.v2 || ![200, 404].includes(probe.status)) throw Error(`OpenCode v2 unavailable: HTTP ${probe.status}`);
     const resp = await fetch(`${this.serverUrl}/config`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
-    if (!resp.ok) {
+    await resp.body?.cancel();
+    if (!resp.ok || !resp.headers.get("content-type")?.includes("application/json")) {
       throw new Error(`opencode serve unreachable: HTTP ${resp.status}`);
     }
   }
@@ -466,7 +490,15 @@ class OpencodeRpcClient {
   }
 
   // ── 线程 ────────────────────────────────────────────
+  rememberV2Session(session) {
+    const cwd = session.location.directory;
+    this.threads.set(session.id, { ...this.threads.get(session.id), sessionId: session.id, cwd });
+    this.sessionDirs.set(session.id, cwd);
+    return this.threadResponse(session.id);
+  }
+
   async startThread({ cwd } = {}) {
+    if (this.v2) return this.rememberV2Session(await this.v2.start(cwd));
     // opencode 的 POST /session 通过 query 参数 ?directory= 指定工作目录
     //（body 里的 cwd 会被忽略，实测 session.directory 会固定为 serve 启动目录）。
     const url = new URL(`${this.serverUrl}/session`);
@@ -505,6 +537,7 @@ class OpencodeRpcClient {
   async resumeThread({ threadId }) {
     const normalized = String(threadId || "").trim();
     if (!normalized) throw new Error("thread/resume requires a non-empty threadId");
+    if (this.v2) return this.rememberV2Session(await this.v2.resume(normalized));
     const resp = await fetch(`${this.serverUrl}/session/${normalized}`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
     if (resp.status === 404) throw new Error(`opencode session not found: ${normalized}`);
     if (!resp.ok) throw new Error(`opencode get session failed: HTTP ${resp.status}`);
@@ -527,6 +560,10 @@ class OpencodeRpcClient {
   }
 
   async listThreads({ limit = 100 } = {}) {
+    if (this.v2) {
+      const data = await this.v2.list(limit);
+      return { data, result: { data } };
+    }
     // opencode 的 /session 列表只返回当前 directory 的 session。
     // 要列出所有目录的会话：查 serve 根目录 + 所有已知目录（bind 过的），合并去重。
     const directories = new Set([this.serveRoot || ""]);
@@ -565,6 +602,7 @@ class OpencodeRpcClient {
   }
 
   async listModels() {
+    if (this.v2) return this.v2.models();
     const headers = buildAuthHeaders();
     const config = await fetchJson(`${this.serverUrl}/config`, 5000, headers).catch(() => ({}));
     this.configCache = config;
@@ -663,6 +701,7 @@ class OpencodeRpcClient {
   }
 
   async loadConfig() {
+    if (this.v2 && !this.configCache) await this.v2.models();
     if (this.configCache) return this.configCache;
     const resp = await fetch(`${this.serverUrl}/config`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
     if (!resp.ok) {
@@ -720,6 +759,10 @@ class OpencodeRpcClient {
 
   // ── 模型上下文窗口：从 /config 的 limit.context 解析 ──
   async resolveSessionContextWindow(sessionId) {
+    if (this.v2) {
+      const model = (await this.v2.resume(sessionId)).model;
+      return findModelContextWindow(await this.loadConfig(), model?.providerID, model?.id);
+    }
     try {
       if (!this.configFetched) {
         const resp = await fetch(`${this.serverUrl}/config`, { headers: buildAuthHeaders(), signal: AbortSignal.timeout(5000) });
@@ -773,8 +816,10 @@ class OpencodeRpcClient {
     accessMode = null,
     workspaceRoot = "",
   }) {
-    const modelSelection = await this.resolveModelSelection(model);
+    const requested = this.v2 && !model ? (await this.loadConfig()).model : model;
+    const modelSelection = await this.resolveModelSelection(requested);
     let tid = threadId;
+    if (this.v2 && tid && !this.threads.has(tid)) await this.resumeThread({ threadId: tid });
     let st = this.threads.get(tid);
     if (!tid || !st) {
       ({ threadId: tid } = await this.startThread({ cwd: workspaceRoot }));
@@ -809,6 +854,7 @@ class OpencodeRpcClient {
     const parts = [{ type: "text", text: prompt }];
 
     const run = {
+      ...(this.v2 && { controller: new AbortController() }),
       turnId,
       buffer: "",
       toolItems: new Map(),   // callID -> { id, type, name, command }
@@ -853,6 +899,7 @@ class OpencodeRpcClient {
     const fail = (reason) => {
       if (run.settled || run.cancelling) return;
       run.settled = true;
+      run.controller?.abort();
       if (run.firstTimer) clearTimeout(run.firstTimer);
       if (run.turnTimer) clearTimeout(run.turnTimer);
       clearTimeout(run.idleTimer);
@@ -914,6 +961,11 @@ class OpencodeRpcClient {
       } else {
         this.log(`effort=${requestedEffort} 不在 ${modelSelection.providerID}/${modelSelection.modelID} 可选 variants [${declared.join(",")}] 内，忽略`);
       }
+    }
+    if (this.v2) {
+      this.v2.send(tid, run, prompt, modelSelection, body.variant, isReadOnlyAccessMode(accessMode))
+        .catch(error => fail(`OpenCode v2 未能确认本轮回复${error.status ? `（HTTP ${error.status}）` : ""}，请检查会话。`));
+      return { threadId: tid, turnId };
     }
     const respPromise = postWithRetry(`${this.serverUrl}/session/${sessionId}/message`, body)
       .catch((err) => {
@@ -981,6 +1033,7 @@ class OpencodeRpcClient {
     const run = this.running.get(threadId);
     const expired = () => Object.assign(Error("OpenCode request expired"), { code: "INTERACTION_EXPIRED" });
     if (!run || run.turnId !== turnId || run.settled || run.cancelling) throw expired();
+    if (this.v2) return this.v2.reply(run, kind, requestId, action, body);
     const url = new URL(this.serverUrl + "/" + kind + "/" + encodeURIComponent(requestId) + "/" + action);
     const dir = this.sessionDirs.get(threadId);
     if (dir) url.searchParams.set("directory", dir);
@@ -1131,6 +1184,7 @@ class OpencodeRpcClient {
             } else if (command) {
               run.toolItems.get(callID).command = command;
             }
+            if (status === "running") run.toolItems.get(callID).startedAt ||= Date.now();
             this.emit("item/started", {
               threadId: tid,
               turnId,
@@ -1290,12 +1344,24 @@ class OpencodeRpcClient {
   async sendResponse() { return {}; }
   sendRaw() { return {}; }
 
-  /**
-   * 运行中引导：向正在跑的 opencode 会话注入一条新消息。
-   * opencode 的 POST /session/{id}/message 在会话忙碌时会把它当作对当前
-   * turn 的追加输入（实测可穿透），后续 SSE delta 仍走当前 turn 的事件流。
-   * 与 sendUserMessage 的区别：不做 busy 拒绝、不新建 turnId，直接注入。
-   */
+  // Only report observed state. Never expose tool inputs, output or inbox IDs.
+  getTurnProgress(threadId, turnId) {
+    const run = this.running.get(threadId);
+    if (!run || run.turnId !== turnId || run.settled || run.cancelling) return;
+    let oldest;
+    for (const item of run.toolItems.values()) {
+      if (item.startedAt && (!oldest || item.startedAt < oldest.startedAt)) oldest = item;
+    }
+    const steers = [...(run.steers?.values() || [])];
+    return {
+      waitingSince: oldest?.startedAt,
+      command: ["bash", "shell"].includes(oldest?.name),
+      queued: steers.filter(s => s === "queued").length,
+      delivered: steers.filter(s => s === "delivered").length,
+    };
+  }
+
+  // V2 acknowledges enqueueing; only session.inbox.delivered confirms delivery.
   async steerTurn({ threadId, expectedTurnId, text, attachments = [], clientUserMessageId = "" } = {}) {
     const normalized = String(threadId || "").trim();
     const expected = String(expectedTurnId || "").trim();
@@ -1319,6 +1385,28 @@ class OpencodeRpcClient {
       if (files.length) prompt += "\n\n[附件]\n" + files.join("\n");
     }
 
+    if (this.v2) {
+      if (!run.delivered || run.cancelling || run.settled) throw Error("OpenCode turn is not ready");
+      const active = await this.v2.request("/session/active", undefined, { signal: run.controller.signal });
+      if (!active.data?.[run.nativeId] || run.ending || run.settled || run.cancelling
+        || this.running.get(normalized) !== run) throw Error("active turn changed");
+      const id = `msg_${randomUUID().replaceAll("-", "")}`;
+      (run.steers ||= new Map()).set(id, "submitting");
+      const receipt = await this.v2.request(`/session/${encodeURIComponent(run.nativeId)}/prompt`, {
+        id, text: prompt, delivery: "steer", resume: false,
+      }, { signal: run.controller.signal }).catch(error => {
+        if (error.status) throw error;
+        throw Object.assign(Error("OpenCode steer result unknown"), { code: "STEER_RESULT_UNKNOWN" });
+      });
+      if (receipt.data?.id !== id || receipt.data.sessionID !== run.nativeId) throw Error("OpenCode steer receipt missing");
+      if (receipt.data.delivery !== "steer" || (run.steers.get(id) !== "delivered" &&
+        (run.ending || run.settled || run.cancelling || this.running.get(normalized) !== run))) {
+        await this.v2.cancelPendingSteer(run, id);
+        throw Object.assign(Error("OpenCode steer result unknown"), { code: "STEER_RESULT_UNKNOWN" });
+      }
+      if (run.steers.get(id) === "submitting") run.steers.set(id, "queued");
+      return { threadId: normalized, turnId: run.turnId, delivery: run.steers.get(id) };
+    }
     // A timed-out POST may already have been accepted. Steering has no idempotency key.
     const response = await postWithRetry(`${this.serverUrl}/session/${normalized}/message`, {
       parts: [{ type: "text", text: prompt }],
@@ -1339,6 +1427,16 @@ class OpencodeRpcClient {
     if (!normalized) return {};
     const run = this.running.get(normalized);
     if (expectedTurnId && run?.turnId && run.turnId !== expectedTurnId) {
+      return {};
+    }
+    if (run && this.v2) {
+      run.cancelling = true;
+      run.controller.abort();
+      try {
+        if (run.submitted) await this.v2.request(`/session/${encodeURIComponent(run.nativeId)}/interrupt`, {}, { timeout: 5000 });
+      } finally {
+        this.v2.cancel(normalized, run);
+      }
       return {};
     }
     if (run) {
@@ -1385,6 +1483,7 @@ class OpencodeRpcClient {
   killAll() {
     this.stopSseLoop();
     for (const run of this.running.values()) {
+      run.controller?.abort();
       clearTimeout(run.firstTimer);
       clearTimeout(run.turnTimer);
       clearTimeout(run.idleTimer);
