@@ -51,10 +51,6 @@ async function handleStopCommand(runtime, normalized) {
     return;
   }
 
-  const canceledCount = runtime.threadFollowUps?.get(threadId)?.length || 0;
-  runtime.threadFollowUps?.delete(threadId);
-  const canceledNotice = canceledCount ? `\n\n已同时取消 ${canceledCount} 条排队消息。` : "";
-
   const cleanupInterruptedTurn = () => {
     const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
     if (!runtime.settlingTurnByThreadId?.has(threadId)
@@ -71,19 +67,30 @@ async function handleStopCommand(runtime, normalized) {
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: `已发送停止请求，并已清理飞书端运行状态。可以继续发新消息。${canceledNotice}`,
+      text: `已发送停止请求，并已清理飞书端运行状态。可以继续发新消息。`,
     });
   } catch (error) {
     cleanupInterruptedTurn();
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
       replyToMessageId: normalized.messageId,
-      text: `${formatFailureText("停止请求未确认", error)}\n\n我已先清理飞书端运行状态，你可以继续发消息；如果终端侧仍在跑，建议稍后再发一次 /stop。${canceledNotice}`,
+      text: `${formatFailureText("停止请求未确认", error)}\n\n我已先清理飞书端运行状态，你可以继续发消息；如果终端侧仍在跑，建议稍后再发一次 /stop。`,
     });
   }
 }
 
-function handleCodexMessage(runtime, message, onThreadIdle) {
+function handleCodexMessage(runtime, message) {
+  if (message?.method === "turn/guidanceUnconsumed") {
+    const { threadId, turnId, count, items } = message.params || {};
+    const ctx = runtime.pendingChatContextByThreadId.get(threadId);
+    const missed = count || items?.length;
+    if (ctx?.chatId && missed && turnId && runtime.activeTurnIdByThreadId.get(threadId) === turnId) {
+      runtime.sendInfoCardMessage({ chatId: ctx.chatId, replyToMessageId: ctx.messageId, kind: "error",
+        text: `本轮结束时仍有 ${missed} 条引导未被接收。不会自动转到下一轮，如仍需要请重发。`,
+      }).catch(() => console.warn("[bridge] missed guidance notice failed"));
+    }
+    return;
+  }
   if (message?.method === "thread/goal/cleared"
     || (message?.method === "thread/goal/updated" && message.params?.goal?.status === "complete")) {
     runtime.goalReplyContextByThreadId?.delete(message.params?.threadId);
@@ -277,7 +284,6 @@ function handleCodexMessage(runtime, message, onThreadIdle) {
         console.error(`[codex-im] failed to clear pending reaction: ${error.message}`);
       });
       runtime.cleanupThreadRuntimeState(threadId);
-      onThreadIdle?.(runtime, threadId);
     });
 }
 
@@ -628,6 +634,23 @@ function normalizeReasoningSummaryText(value, maxLength = MAX_REASONING_SUMMARY_
   return clean.slice(0, maxLength - 1).trimEnd().replace(/[\uD800-\uDBFF]$/, "") + "…";
 }
 
+function resolveStreamPolicy(runtime, threadId, chatId) {
+  const replyContext = runtime.pendingChatContextByThreadId?.get?.(threadId)
+    || runtime.goalReplyContextByThreadId?.get?.(threadId);
+  const chatType = typeof runtime.resolveChatType === "function"
+    ? runtime.resolveChatType(chatId)
+    : (replyContext?.chatType || "");
+  const isGroup = chatType === "group";
+  const isPlainExternalGroup = isGroup && replyContext?.isExternalGroup === true
+    && runtime.config?.externalGroupPlainText !== false;
+  const streamEnabled = isPlainExternalGroup
+    ? false
+    : isGroup
+      ? Boolean(runtime.config?.feishuGroupStreamingOutput)
+      : Boolean(runtime.config?.feishuStreamingOutput);
+  return { isPlainExternalGroup, streamEnabled };
+}
+
 function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
   const params = message?.params || {};
   const threadId = String(params?.threadId || "").trim();
@@ -651,6 +674,8 @@ function refreshStreamingReplyCardForProgress(runtime, message, options = {}) {
   if (!threadId || !turnId || !chatId) {
     return;
   }
+  // Progress must not flush a buffered plain-text answer as a second message.
+  if (resolveStreamPolicy(runtime, threadId, chatId).isPlainExternalGroup) return;
   const runKey = codexMessageUtils.buildRunKey(threadId, turnId);
   const currentRunKey = runtime.currentRunKeyByThreadId.get(threadId) || "";
   if (!runtime.replyCardByRunKey.has(runKey) && !runtime.replyCardByRunKey.has(currentRunKey)) {
@@ -929,19 +954,7 @@ async function deliverToFeishu(runtime, event) {
     if (deltaStartsFreshReply) {
       runtime.progressRunKeyByThreadId.delete(event.payload.threadId);
     }
-    const replyContext = runtime.pendingChatContextByThreadId?.get?.(event.payload.threadId)
-      || runtime.goalReplyContextByThreadId?.get?.(event.payload.threadId);
-    const chatType = typeof runtime.resolveChatType === "function"
-      ? runtime.resolveChatType(event.payload.chatId)
-      : (replyContext?.chatType || "");
-    const isGroup = chatType === "group";
-    const isPlainExternalGroup = isGroup && replyContext?.isExternalGroup === true
-      && runtime.config?.externalGroupPlainText !== false;
-    const streamEnabled = isPlainExternalGroup
-      ? false
-      : isGroup
-        ? Boolean(runtime.config?.feishuGroupStreamingOutput)
-        : Boolean(runtime.config?.feishuStreamingOutput);
+    const { streamEnabled } = resolveStreamPolicy(runtime, event.payload.threadId, event.payload.chatId);
     await runtime.upsertAssistantReplyCard({
       threadId: event.payload.threadId,
       turnId: event.payload.turnId,
@@ -957,19 +970,7 @@ async function deliverToFeishu(runtime, event) {
   }
 
   if (event.type === "im.run_state") {
-    const replyContext = runtime.pendingChatContextByThreadId?.get?.(event.payload.threadId)
-      || runtime.goalReplyContextByThreadId?.get?.(event.payload.threadId);
-    const chatType = typeof runtime.resolveChatType === "function"
-      ? runtime.resolveChatType(event.payload.chatId)
-      : (replyContext?.chatType || "");
-    const isGroup = chatType === "group";
-    const isPlainExternalGroup = isGroup && replyContext?.isExternalGroup === true
-      && runtime.config?.externalGroupPlainText !== false;
-    const streamEnabled = isPlainExternalGroup
-      ? false
-      : isGroup
-        ? Boolean(runtime.config?.feishuGroupStreamingOutput)
-        : Boolean(runtime.config?.feishuStreamingOutput);
+    const { isPlainExternalGroup, streamEnabled } = resolveStreamPolicy(runtime, event.payload.threadId, event.payload.chatId);
     if (event.payload.state === "streaming") {
       if (!streamEnabled) {
         return;
@@ -1017,15 +1018,18 @@ async function deliverToFeishu(runtime, event) {
           });
         }
         let providerReceipt = String(delivery?.providerReceipt || "").trim();
-        if (providerReceipt) { await runtime.deliveryReceipts.recordOutboundCompletion({
-          inboundMessageId,
-          providerReceipt,
-        }); } else { console.warn("[codex-im] final: no provider receipt, not dropping"); await runtime.deliveryReceipts.recordOutboundFailure({ inboundMessageId, failureClass: "receipt-unknown" }); }
+        if (providerReceipt) {
+          await runtime.deliveryReceipts.recordOutboundCompletion({ inboundMessageId, providerReceipt });
+        } else {
+          await runtime.deliveryReceipts.recordOutboundUnknown({ inboundMessageId, failureClass: "receipt-unknown" });
+        }
       } catch (error) {
-        await runtime.deliveryReceipts.recordOutboundFailure({
-          inboundMessageId,
-          failureClass: error?.code || error?.name || "send",
-        });
+        // Only a definite provider rejection is final; a lost response can arrive later.
+        const status = Number(error?.response?.status ?? error?.httpStatus ?? error?.status ?? error?.statusCode);
+        const rejected = error?.feishuRejected === true || (status >= 400 && status < 500 && status !== 408 && status !== 499);
+        const data = { inboundMessageId, failureClass: error?.code || error?.name || "send" };
+        if (rejected) await runtime.deliveryReceipts.recordOutboundFailure(data);
+        else await runtime.deliveryReceipts.recordOutboundUnknown(data);
         throw error;
       }
     } else if (event.payload.state === "failed") {

@@ -10,6 +10,7 @@ async function main() {
   const hook = new DeliveryReceiptHook({
     cliPath: "/test/ledger",
     ledgerPath: "/test/ledger.sqlite3",
+    namespace: "codex",
     exec: async (command, args) => {
       calls.push({ command, args });
       return { stdout: "ok" };
@@ -35,15 +36,18 @@ async function main() {
   assert.ok(!serialized.includes("provider-raw"));
   assert.ok(calls[0].args.includes("append"));
   assert.ok(calls[1].args.includes("transition"));
-  assert.deepStrictEqual(buildReceiptIds("message-raw"), buildReceiptIds("message-raw"));
+  assert.deepStrictEqual(buildReceiptIds("message-raw", "codex"), buildReceiptIds("message-raw", "codex"));
   assert.strictEqual(buildReceiptIds("message-raw", "codex").runId.startsWith("codex-run-"), true);
   assert.strictEqual(buildReceiptIds("message-raw", "claude").runId.startsWith("claude-run-"), true);
-  assert.strictEqual(buildReceiptIds("message-raw", "").runId, buildReceiptIds("message-raw").runId);
-  assert.strictEqual(buildReceiptIds("message-raw", "Invalid Namespace").runId.startsWith("codex-run-"), true);
+  for (const invalid of [undefined, "", "Invalid Namespace"]) {
+    assert.throws(() => buildReceiptIds("message-raw", invalid), /namespace/);
+    assert.throws(() => new DeliveryReceiptHook({ ledgerPath: "/test/ledger.sqlite3", namespace: invalid }), /namespace/);
+  }
 
   const duplicateHook = new DeliveryReceiptHook({
     cliPath: "/test/ledger",
     ledgerPath: "/test/ledger.sqlite3",
+    namespace: "codex",
     exec: async () => {
       const error = new Error("exit 1");
       error.stderr = "duplicate or invalid delivery metadata";
@@ -57,6 +61,7 @@ async function main() {
   const nonfatalHook = new DeliveryReceiptHook({
     cliPath: "/test/ledger",
     ledgerPath: "/test/ledger.sqlite3",
+    namespace: "codex",
     exec: async () => {
       throw new Error("ledger unavailable");
     },
@@ -73,6 +78,7 @@ async function main() {
   const terminalHook = new DeliveryReceiptHook({
     cliPath: "/test/ledger",
     ledgerPath: "/test/ledger.sqlite3",
+    namespace: "codex",
     exec: async (_command, args) => terminalCalls.push(args),
   });
   assert.strictEqual(await terminalHook.recordGenerationFailure({
@@ -129,17 +135,22 @@ async function main() {
     pendingChatContextByThreadId: new Map([
       ["thread-ok", { messageId: "inbound-ok" }],
       ["thread-fail", { messageId: "inbound-fail" }],
+      ["thread-unknown", { messageId: "inbound-unknown" }],
       ["thread-cancel", { messageId: "inbound-cancel" }],
     ]),
     upsertAssistantReplyCard: async ({ threadId, state }) => {
       if (threadId === "thread-fail" && state === "completed") {
-        throw new Error("provider rejected");
+        throw Object.assign(new Error("provider rejected"), { status: 403 });
+      }
+      if (threadId === "thread-unknown" && state === "completed") {
+        throw new Error("response lost");
       }
       return { providerReceipt: "om-provider-confirmed" };
     },
     deliveryReceipts: {
       recordOutboundCompletion: async (payload) => receiptEvents.push(["sent", payload]),
       recordOutboundFailure: async (payload) => receiptEvents.push(["send-failed", payload]),
+      recordOutboundUnknown: async (payload) => receiptEvents.push(["send-unknown", payload]),
       recordGenerationFailure: async (payload) => receiptEvents.push(["generation-failed", payload]),
       recordCancelled: async (payload) => receiptEvents.push(["cancelled", payload]),
     },
@@ -167,6 +178,11 @@ async function main() {
     payload: { threadId: "thread-cancel", turnId: "turn-cancel", chatId: "chat", state: "cancelled" },
   });
   assert.equal(receiptEvents[3][0], "cancelled");
+  await assert.rejects(deliverToFeishu(runtime, {
+    type: "im.run_state",
+    payload: { threadId: "thread-unknown", turnId: "turn-unknown", chatId: "chat", state: "completed" },
+  }), /response lost/);
+  assert.equal(receiptEvents[4][0], "send-unknown");
 
   console.log("delivery receipt hook fixtures ok");
 }

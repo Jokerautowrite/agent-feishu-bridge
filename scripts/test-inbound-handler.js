@@ -11,6 +11,10 @@ async function main() {
     await testDuplicateMemoryIsSuppressed();
     await testDispatchFailureIsVisible();
     await testLedgerFailureIsVisible();
+    appDispatcher.onFeishuTextEvent = originalHandler;
+    await testWorkspaceFailureFeedback("message-opencode-fail");
+    await testWorkspaceFailureFeedback("message-opencode-fallback", { failDetailedCard: true });
+    await testWorkspaceFailureFeedback("message-socket-retry", { retrySocketFailure: true });
     console.log("inbound handler fixtures ok");
   } finally {
     appDispatcher.onFeishuTextEvent = originalHandler;
@@ -112,6 +116,71 @@ async function testLedgerFailureIsVisible() {
     kind: "error",
   }]);
   assert.deepEqual(ledgerEvents, [], "a failed ledger claim must not record a terminal state");
+}
+
+async function testWorkspaceFailureFeedback(messageId, {
+  failDetailedCard = false,
+  retrySocketFailure = false,
+} = {}) {
+  const modelError = "OpenCode v2 has no enabled models";
+  const cardAttempts = [];
+  const deliveredCards = [];
+  const ledgerEvents = [];
+  let turnAttempts = 0;
+  const runtime = {
+    ...createRuntime({
+      ledgerEvents,
+      sendInfoCardMessage: async (payload) => {
+        cardAttempts.push(payload);
+        if (failDetailedCard && cardAttempts.length === 1) {
+          throw new Error("detailed card delivery failed");
+        }
+        deliveredCards.push(payload);
+        return { code: 0, data: { message_id: "feedback-card" } };
+      },
+    }),
+    backend: "opencode",
+    config: {},
+    setChatType() {},
+    dispatchTextCommand: async () => false,
+    resolveWorkspaceContext: async () => ({ bindingKey: "chat-1", workspaceRoot: "/fixture/workspace" }),
+    resolveWorkspaceThreadState: async () => ({ threadId: "" }),
+    setPendingBindingContext() {},
+    addPendingReaction: async () => {},
+    clearPendingReactionForBinding: async () => {},
+    ensureThreadAndSendMessage: async () => {
+      turnAttempts += 1;
+      if (retrySocketFailure && turnAttempts === 1) {
+        throw new Error("app-server socket closed");
+      }
+      throw new Error(modelError);
+    },
+  };
+  const event = buildEvent(messageId);
+  event.sender = { sender_type: "user", sender_id: { open_id: "fixture-user" } };
+  Object.assign(event.message, {
+    chat_type: "p2p",
+    message_type: "text",
+    content: JSON.stringify({ text: "hello" }),
+  });
+
+  await handleInboundFeishuMessage(runtime, event);
+
+  assert.equal(turnAttempts, retrySocketFailure ? 2 : 1);
+  assert.deepEqual(ledgerEvents, [["generation-failed", {
+    inboundMessageId: messageId,
+    failureClass: "dispatch",
+  }]]);
+  assert.equal(cardAttempts.length, failDetailedCard ? 2 : 1, "only a failed detailed send needs fallback");
+  assert.equal(cardAttempts[0].text, `处理失败：${modelError}`);
+  assert.equal(deliveredCards.length, 1);
+  const [card] = deliveredCards;
+  assert.equal(card.chatId, "chat-1");
+  assert.equal(card.replyToMessageId, messageId);
+  if (failDetailedCard) {
+    assert.equal(card.text, "处理消息时发生错误，详情已记录，请稍后重试。");
+    assert.equal(card.kind, "error");
+  }
 }
 
 function createRuntime({

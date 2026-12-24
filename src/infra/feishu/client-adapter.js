@@ -685,7 +685,9 @@ function assertFeishuBusinessOk(response, apiName) {
   const code = Number(response?.code || 0);
   if (Number.isFinite(code) && code !== 0) {
     const message = normalizeIdentifier(response?.msg) || normalizeIdentifier(response?.message) || "unknown error";
-    throw new Error(`Feishu ${apiName} failed: ${code} ${message}`);
+    const error = new Error(`Feishu ${apiName} failed: ${code} ${message}`);
+    error.feishuRejected = true;
+    throw error;
   }
 }
 

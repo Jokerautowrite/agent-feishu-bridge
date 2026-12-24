@@ -612,9 +612,12 @@ function isAllowedCardOperator(runtime, operatorSenderIds, senderAllowlist, chat
       || Boolean(runtime?.groupAdmins?.isAdmin?.(chatId, id))
     ));
   }
-  // 私聊：open_id 随会话变化不可靠，只校验稳定的 user_id。
+  // 私聊：优先校验 user_id；当飞书回调仅下发同应用固定的 open_id（无 user_id）时，允许 open_id 命中白名单。
   if (chatType === "p2p") {
-    return Boolean(userId && senderAllowlist.includes(userId));
+    if (userId) {
+      return senderAllowlist.includes(userId);
+    }
+    return Boolean(openId && senderAllowlist.includes(openId));
   }
   // 群聊：user_id 或 open_id 任一命中即可。
   if (chatType === "group") {
@@ -951,8 +954,8 @@ async function flushReplyCard(runtime, runKey) {
         `[codex-im] CardKit reply failed, falling back to legacy card${cooldownText}: ${error.message}`
       );
       entry.fallbackUsed = true;
-      entry.messageId = "";
-      entry.cardKitCardId = "";
+      // Keep the receipt: legacy rendering must PATCH an already delivered
+      // message, not POST a second reply for the same turn.
       runtime.setReplyCardEntry(runKey, entry);
     }
     // A failed continuation message is not a CardKit entity failure. Keep the
@@ -964,6 +967,8 @@ async function flushReplyCard(runtime, runKey) {
 }
 
 function shouldUseCardKitReply(runtime, entry, now = Date.now()) {
+  // The circuit only selects a transport for new messages.
+  if (entry?.messageId) return Boolean(entry.cardKitCardId && !entry.fallbackUsed);
   return Boolean(
     runtime.config.feishuCardKitStreaming !== false
     && entry
@@ -1109,17 +1114,23 @@ async function flushCardKitReplyCard(runtime, runKey, entry) {
       }
     } catch (error) {
       if (!isCurrent()) return;
-      if (!isCardKitStreamingTimeout(error)) throw error;
-      if (!entry.cardKitStatic) {
+      if (isCardKitStreamingTimeout(error) && !entry.cardKitStatic) {
         if (!(await endCardKitStreaming(runtime, runKey, entry))?.()) return;
         return flushCardKitReplyCard(runtime, runKey, entry);
       }
-      // The expired entity rejects even a static update. Start a new entity
-      // with the entire latest answer, not just the unacknowledged delta.
-      entry.cardKitGeneration += 1;
-      entry.cardKitCardId = "";
-      entry.messageId = "";
-      return flushCardKitReplyCard(runtime, runKey, entry);
+      if (!terminal || isCardKitStreamingTimeout(error)) throw error;
+      // Retry the final snapshot once without optional layout components.
+      // If this also fails, the outer fallback still owns the original message.
+      await adapter.updateCardKitCard({
+        cardId: entry.cardKitCardId,
+        sequence: ++entry.cardKitSequence,
+        card: {
+          schema: "2.0",
+          config: { streaming_mode: false, update_multi: true },
+          body: { elements: [{ tag: "markdown", content }] },
+        },
+      });
+      if (!isCurrent()) return;
     }
   }
 
@@ -1467,11 +1478,11 @@ function buildCardKitOutputElements(runtime, content) {
   if (!split.collapsedContent) {
     return buildOutputSegmentElements(split.visibleContent);
   }
-  const collapsedElements = buildOutputSegmentElements(split.collapsedContent);
   return [
     buildCardKitCollapsiblePanel({
       title: "📄 输出结果 · 展开全文",
-      content: collapsedElements.length === 1 ? collapsedElements[0] : collapsedElements,
+      // CardKit rejects native tables inside a collapsible_panel (10002).
+      content: buildCardKitBodyContainer(split.collapsedContent),
       titleColor: "cus-panel-purple",
       borderColor: "cus-panel-purple",
       expanded: false,
@@ -2051,6 +2062,13 @@ function buildCardKitHeaderTitle(entry, runtime) {
   }
   if (entry?.compactCard && runtime) {
     if (entry.showingProgress && /重试|重连/.test(entry.text)) return `${botPrefix}🟡 正在重试`;
+    const progress = runtime.backend === "opencode" && runtime.codex?.getTurnProgress?.(entry.threadId, entry.turnId);
+    if (progress?.waitingSince) {
+      const duration = formatReplyElapsed(progress.waitingSince, entry.progressHeartbeatAt);
+      const elapsed = entry.progressHeartbeatAt > progress.waitingSince ? ` ${duration}` : "";
+      const queued = progress.queued ? ` · ${progress.queued} 条引导待确认` : "";
+      return `🟡 等待${progress.command ? "命令" : "工具"}返回${elapsed}${queued}`;
+    }
     const last = runtime?.activeTurnLastActivityAtByThreadId?.get(entry.threadId);
     const quiet = Math.floor(((entry.progressHeartbeatAt || Date.now()) - last) / 1000);
     if (quiet >= 60) return `${botPrefix}🟡 已有 ${quiet} 秒未收到新进展`;
@@ -2155,7 +2173,24 @@ async function flushLegacyReplyCard(runtime, runKey, entry) {
       console.error(`[codex-im] failed to clear pending reaction after first reply card: ${error.message}`);
     });
   } else {
-    await patchInteractiveCard(runtime, { messageId: entry.messageId, card });
+    try {
+      await patchInteractiveCard(runtime, { messageId: entry.messageId, card });
+    } catch (error) {
+      // An expired CardKit message may also reject IM edits. Deliver only the
+      // final answer as text, never another progress card.
+      const isCurrent = () => runtime.replyCardByRunKey.get(runKey) === entry;
+      if (!isCurrent()) return;
+      if (!terminal || !entry.cardKitCardId) throw error;
+      const display = buildAssistantDisplayContent(entry);
+      const signature = buildCardKitStatusSignature(runtime, runKey, entry);
+      const response = await runtime.requireFeishuAdapter().sendTextMessage({
+        chatId: entry.chatId, text: display.answer, replyToMessageId: entry.messageId,
+      });
+      const providerReceipt = codexMessageUtils.extractCreatedMessageId(response);
+      if (!providerReceipt) throw new Error("Feishu text fallback did not return message_id");
+      const result = await finishReplyCard(runtime, runKey, entry, display, signature, isCurrent);
+      return result && { providerReceipt };
+    }
   }
   if (terminal) {
     const isCurrent = () => runtime.replyCardByRunKey.get(runKey) === entry;
@@ -2209,7 +2244,9 @@ async function refreshStreamingStatus(runtime, now = Date.now()) {
       || runtime.pendingApprovalByThreadId?.has?.(entry.threadId)
     );
     // Only heartbeat when actually waiting or silent >= 60s (avoids 15s full-card spam).
-    if (!waiting && now - lastActivity < 60000) continue;
+    const toolStarted = runtime.backend === "opencode" && entry.compactCard
+      && runtime.codex?.getTurnProgress?.(entry.threadId, entry.turnId)?.waitingSince;
+    if (!waiting && now - lastActivity < 60000 && !(toolStarted && now - toolStarted >= 60000)) continue;
     if (now - (entry.progressHeartbeatAt || 0) < 30000) continue;
     entry.progressHeartbeatAt = now;
     updates.push(scheduleReplyCardFlush(runtime, runKey, { immediate: true }));
@@ -2309,11 +2346,11 @@ async function flushAssistantReplyCardNow(runtime, { threadId, turnId = "" } = {
   return enqueueReplyCardFlush(runtime, runKey);
 }
 
-function formatReplyElapsed(startedAt) {
+function formatReplyElapsed(startedAt, now = Date.now()) {
   if (!startedAt || !Number.isFinite(startedAt)) {
     return "";
   }
-  const elapsedSeconds = Math.max(0, (Date.now() - startedAt) / 1000);
+  const elapsedSeconds = Math.max(0, (now - startedAt) / 1000);
   if (elapsedSeconds < 10) {
     return `${elapsedSeconds.toFixed(1)}s`;
   }

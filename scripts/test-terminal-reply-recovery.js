@@ -144,7 +144,10 @@ async function testFinalReceiptDoesNotBlindRetry() {
       async recordOutboundCompletion() {
         assert.fail("an ambiguous final receipt must not be recorded as delivered");
       },
-      async recordOutboundFailure({ inboundMessageId, failureClass }) {
+      async recordOutboundFailure() {
+        assert.fail("a missing receipt is not a confirmed rejection");
+      },
+      async recordOutboundUnknown({ inboundMessageId, failureClass }) {
         calls.recorded += 1;
         assert.equal(inboundMessageId, "message-retry");
         assert.equal(failureClass, "receipt-unknown");

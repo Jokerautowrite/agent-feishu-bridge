@@ -74,9 +74,9 @@ async function main() {
   const queued = createRuntime();
   queued.activeTurnIdByThreadId.set("queued", "turn-1");
   queued.activeTurnStartedAtByThreadId.set("queued", Date.now() - 3600000);
-  queued.threadFollowUps = new Map([["queued", [{}]]]);
+  queued.settlingTurnByThreadId = new Map([["queued", { turnId: "turn-1" }]]);
   await queued.clearStaleTurns(900000);
-  assert.equal(queued.activeTurnIdByThreadId.get("queued"), "turn-1", "queued work must wait for a backend terminal event");
+  assert.equal(queued.activeTurnIdByThreadId.get("queued"), "turn-1", "settlement must not race the watchdog");
   const busy = createRuntime();
   busy.activeTurnStartedAtByThreadId.set("busy", Date.now() - 60 * 60 * 1000);
   busy.activeTurnLastActivityAtByThreadId.set("busy", Date.now());

@@ -12,7 +12,6 @@ try {
   DatabaseSync = null;
 }
 
-const DEFAULT_NAMESPACE = "codex";
 const NAMESPACE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_TRACKED_RUN_IDS = 2048;
 
@@ -49,7 +48,7 @@ class DeliveryReceiptHook {
   constructor({ cliPath = "", ledgerPath = "", namespace = "", exec } = {}) {
     this.cliPath = String(cliPath || "").trim();
     this.ledgerPath = String(ledgerPath || "").trim();
-    this.namespace = normalizeNamespace(namespace);
+    this.namespace = this.ledgerPath || namespace ? normalizeNamespace(namespace) : "";
     this.hasCustomExec = typeof exec === "function";
     this.exec = this.hasCustomExec ? exec : execFileAsync;
     this.completedRunIds = new Set();
@@ -316,6 +315,13 @@ class DeliveryReceiptHook {
     }
   }
 
+  async recordOutboundUnknown({ inboundMessageId = "", failureClass = "missing-receipt" } = {}) {
+    return this.recordTerminal({
+      inboundMessageId, generationStatus: "succeeded", deliveryStatus: "unknown",
+      receiptPrefix: "feishu-unconfirmed", detail: failureClass,
+    });
+  }
+
   async recordOutboundFailure({ inboundMessageId = "", failureClass = "send" } = {}) {
     return this.recordTerminal({
       inboundMessageId,
@@ -398,11 +404,13 @@ class DeliveryReceiptHook {
 }
 
 function normalizeNamespace(value) {
-  const normalized = String(value || "").trim().toLowerCase();
-  return NAMESPACE_PATTERN.test(normalized) ? normalized : DEFAULT_NAMESPACE;
+  if (typeof value !== "string" || !NAMESPACE_PATTERN.test(value)) {
+    throw new Error("An explicit lowercase delivery ledger namespace is required for each bridge");
+  }
+  return value;
 }
 
-function buildReceiptIds(rawMessageId, namespace = DEFAULT_NAMESPACE) {
+function buildReceiptIds(rawMessageId, namespace) {
   const digest = sha256(rawMessageId);
   const prefix = normalizeNamespace(namespace);
   return {

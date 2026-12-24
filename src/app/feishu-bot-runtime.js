@@ -109,6 +109,7 @@ class FeishuBotRuntime {
       appServerProfile: config.codexAppServerProfile,
       extraModels: config.extraCodexModels,
       modelDisplayPrefix: config.modelDisplayPrefix,
+      defaultCodexModel: config.defaultCodexModel,
       logLevel: config.logLevel,
       requestTimeoutMs: config.codexRpcTimeoutMs,
       turnStartTimeoutMs: config.codexTurnStartTimeoutMs,
@@ -127,7 +128,6 @@ class FeishuBotRuntime {
         codexProviders: config.codexProviders,
         codexDefaultProvider: config.codexDefaultProvider,
         codexResumeAliases: config.codexResumeAliases,
-        defaultCodexModel: config.defaultCodexModel,
       })
       : new CodexRpcClient(codexClientOptions);
     restrictModels(this.codex, config, this.sessionStore);
@@ -514,6 +514,7 @@ class FeishuBotRuntime {
       return;
     }
     const seconds = Number(this.config.proactivePollSeconds || 60);
+    let previousBacklog = "0/0";
     const poll = () => {
       pollProactiveOutboxOnce({
         dir: outboxDir,
@@ -522,6 +523,12 @@ class FeishuBotRuntime {
         explicitChatId: this.config.proactiveChatId,
         dryRun: this.config.proactiveDryRun,
       }).then((report) => {
+        if (report.busy) return; // A skipped poll did not inspect the backlog.
+        const signature = [report.needsReview || 0, report.needsRouting || 0].join("/");
+        if (signature !== previousBacklog) {
+          console.warn(`[codex-im] proactive outbox needsReview=${report.needsReview || 0} needsRouting=${report.needsRouting || 0}`);
+          previousBacklog = signature;
+        }
         if (report.sent || report.failed || report.skipped) {
           console.log(
             `[codex-im] proactive outbox scanned=${report.scanned} sent=${report.sent} `
@@ -592,9 +599,7 @@ class FeishuBotRuntime {
   async clearStaleTurns(timeoutMs) {
     const now = Date.now();
     for (const [threadId, startedAt] of this.activeTurnStartedAtByThreadId.entries()) {
-      // An inactivity timeout is not a backend terminal event. Releasing a
-      // queued thread here could start a follow-up before the old process exits.
-      if (this.settlingTurnByThreadId?.has(threadId) || this.threadFollowUps?.has(threadId)) continue;
+      if (this.settlingTurnByThreadId?.has(threadId)) continue;
       if (this.interactions?.hasWaiting(threadId, this.activeTurnIdByThreadId.get(threadId))) continue;
       const lastActivityAt = this.activeTurnLastActivityAtByThreadId?.get(threadId) || startedAt;
       if (!lastActivityAt || now - lastActivityAt < timeoutMs) {
@@ -610,7 +615,6 @@ class FeishuBotRuntime {
       // A progress/terminal/new-turn event may have arrived while removing the reaction.
       const latestActivityAt = this.activeTurnLastActivityAtByThreadId?.get(threadId) || startedAt;
       if (this.settlingTurnByThreadId?.has(threadId)
-        || this.threadFollowUps?.has(threadId)
         || this.activeTurnStartedAtByThreadId.get(threadId) !== startedAt
         || (this.activeTurnIdByThreadId.get(threadId) || "") !== turnId
         || Date.now() - latestActivityAt < timeoutMs) {
@@ -977,6 +981,7 @@ async function handleInboundFeishuMessage(runtime, data) {
         failureClass: "dispatch",
       });
     }
+    if (error instanceof appDispatcher.ReportedDispatchError) return;
     const chatId = String(data?.message?.chat_id || "").trim();
     if (!chatId || typeof runtime.sendInfoCardMessage !== "function") {
       return;

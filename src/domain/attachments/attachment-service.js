@@ -1,5 +1,4 @@
 const os = require("os");
-const { privateTasks } = require("../interaction/task-progress");
 const fs = require("fs");
 const path = require("path");
 const { formatFailureText } = require("../../shared/error-text");
@@ -26,7 +25,7 @@ async function prepareAttachmentMessage(runtime, normalized, { workspaceRoot = "
   try {
     const downloaded = [];
     for (const original of pendingAttachments) {
-      const attachment = privateTasks(runtime, normalized.chatId, normalized.chatType) && original.resourceType === "media"
+      const attachment = original.resourceType === "media"
         ? { ...original, kind: "video", resourceType: "file" } : original;
       const filePath = buildAttachmentCachePath(runtime.config, normalized, attachment);
       const result = await runtime.requireFeishuAdapter().downloadMessageResource({
@@ -246,6 +245,9 @@ function preserveNonDownloadedAttachments(attachments, downloaded) {
 function inferDefaultContentType(attachment) {
   if (attachment.kind === "image") {
     return "image/png";
+  }
+  if (attachment.kind === "video") {
+    return "video/mp4";
   }
   if (attachment.kind === "audio") {
     return "audio/opus";

@@ -15,6 +15,26 @@ function test(name, callback) {
   try { callback(); checked += 1; } catch (error) { failures.push(`${name}: ${error.message}`); }
 }
 
+test("switching away remembers an implicit official route without pinning the workspace", () => {
+  const { restrictModels } = require("../src/shared/model-policy");
+  const filePath = file("implicit-route");
+  const store = new SessionStore({ filePath });
+  restrictModels({}, {
+    defaultCodexModel: "openai/example",
+    codexProviders: { openai: { chatgpt: true, models: ["example"] } },
+    modelGateway: { prefix: "gateway", url: "https://example.invalid", manual: [] },
+  }, store);
+  store.setThreadIdForWorkspace("b", "/project", "first");
+  store.setThreadIdForWorkspace("b", "/project", "second");
+  assert.strictEqual(store.getCodexParamsForWorkspace("b", "/project").model, "");
+  store.setCodexParamsForWorkspace("b", "/project", { model: "gateway/src/example", effort: "high" });
+  store.setThreadIdForWorkspace("b", "/project", "first");
+  assert.deepStrictEqual(new SessionStore({ filePath }).getBinding("b").paramsByThread, {
+    first: { model: "openai/example", effort: "" },
+    second: { model: "gateway/src/example", effort: "high" },
+  });
+});
+
 test("new store persists private valid state", () => {
   const filePath = file("new");
   const store = new SessionStore({ filePath });

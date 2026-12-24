@@ -7,6 +7,7 @@ const {
   buildLegacyReplyCard,
   disposeReplyRunState,
   flushAssistantReplyCardNow,
+  refreshStreamingStatus,
   openCardKitCircuit,
   resolveReplyCardEffort,
   resolveReplyCardModel,
@@ -358,7 +359,85 @@ function createCardRun(runtime, name) {
   };
 }
 
-async function testCardKitTimeoutIsLocalAndReplacesExpiredEntity() {
+function testCollapsedTableStaysMarkdown() {
+  const table = "| Key | Value |\n| --- | --- |\n| Example | 123 |";
+  const entry = { state: "completed", threadId: "t", turnId: "a", startedAt: Date.now() };
+  const render = (answer) => buildCardKitFinalCard(createRuntime(), entry, { answer }).body.elements;
+  const elements = render(`Intro\n\n${table}\n\n${"Details. ".repeat(80)}\n\nConclusion: Done`);
+  const panel = elements.find((el) => el.tag === "collapsible_panel" && /输出结果/.test(el.header.title.content));
+  assert.ok(panel);
+  assert.doesNotMatch(JSON.stringify(panel), /"tag":"table"/);
+  assert.ok(collectCardText(panel).includes(table));
+  assert.ok(render(table).some((el) => el.tag === "table"));
+}
+
+async function testCardKitRejectedUpdateKeepsOneMessage() {
+  const { runtime, adapter, calls } = createCardKitFixture();
+  const run = createCardRun(runtime, "unsupported");
+  await run.write("开始");
+  await run.flush();
+  const original = run.entry.cardKitCardId;
+  const update = adapter.updateCardKitCard;
+  let rejected = false;
+  adapter.updateCardKitCard = async (args) => {
+    await update(args);
+    if (!rejected) {
+      rejected = true;
+      throw new Error("Feishu card.update failed: 10002 type of element is not supported");
+    }
+  };
+  const result = await run.write("，最终内容", { state: "completed" });
+  assert.equal(result.providerReceipt, `message-${original}`);
+  assert.deepEqual(calls.map(({ op }) => op), ["create", "settings", "update", "update"]);
+  assert.ok(calls.every(({ cardId }) => cardId === original));
+  assert.equal(calls.at(-1).sequence, 3);
+  assert.deepEqual(calls.at(-1).card.body.elements.map(({ tag }) => tag), ["markdown"]);
+  assert.match(collectCardText(calls.at(-1).card.body), /最终内容/);
+  assert.equal(runtime.cardKitCircuitOpenUntil, 0);
+}
+
+async function testLegacyDeliveryStaysOnFirstMessage() {
+  const { runtime, adapter } = createCardKitFixture();
+  const run = createCardRun(runtime, "legacy");
+  const ops = [];
+  adapter.createCardEntity = async () => { ops.push("create"); throw new Error("creation rejected"); };
+  adapter.sendInteractiveCard = async () => { ops.push("send"); return { data: { message_id: "legacy" } }; };
+  adapter.patchInteractiveCard = async ({ messageId }) => ops.push(`patch:${messageId}`);
+  await run.write("开始");
+  await run.flush();
+  runtime.cardKitCircuitOpenUntil = 0;
+  const result = await run.write("完成", { state: "completed" });
+  assert.equal(result.providerReceipt, "legacy");
+  assert.deepEqual(ops, ["create", "send", "patch:legacy"]);
+  assert.equal(shouldUseCardKitReply(runtime, { messageId: "legacy" }), false);
+}
+
+async function testRejectedEditsDoNotPostAnotherCard() {
+  const { runtime, adapter, calls } = createCardKitFixture();
+  const run = createCardRun(runtime, "edit-rejected");
+  await run.write("开始");
+  await run.flush();
+  const messageId = run.entry.messageId;
+  const edits = [];
+  const texts = [];
+  adapter.updateCardKitCard = async () => { throw new Error("10002 invalid layout"); };
+  adapter.patchInteractiveCard = async (args) => {
+    edits.push(args.messageId);
+    throw new Error("edit rejected");
+  };
+  adapter.sendTextMessage = async (args) => {
+    texts.push(args);
+    return { data: { message_id: "text-receipt" } };
+  };
+  const result = await run.write("，收尾", { state: "completed" });
+  assert.equal(calls.filter(({ op }) => op === "create").length, 1);
+  assert.deepEqual(edits, [messageId]);
+  assert.deepEqual(texts, [{ chatId: run.chatId, text: "开始，收尾", replyToMessageId: messageId }]);
+  assert.deepEqual(result, { providerReceipt: "text-receipt" });
+  assert.equal(run.entry, undefined);
+}
+
+async function testCardKitTimeoutIsLocalAndPatchesOriginalMessage() {
   const { runtime, adapter, calls } = createCardKitFixture();
   const first = createCardRun(runtime, "expired");
   const other = createCardRun(runtime, "healthy");
@@ -366,6 +445,7 @@ async function testCardKitTimeoutIsLocalAndReplacesExpiredEntity() {
     await run.write("开始");
     await run.flush();
   }
+  adapter.patchInteractiveCard = async (args) => calls.push({ op: "patch", ...args });
   const expired = first.entry.cardKitCardId;
   const healthy = other.entry.cardKitCardId;
   for (const operation of ["streamCardContent", "setCardStreamingMode", "updateCardKitCard"]) {
@@ -379,26 +459,24 @@ async function testCardKitTimeoutIsLocalAndReplacesExpiredEntity() {
   }
   await first.write("，继续处理");
   await first.flush();
-  const replacement = first.entry.cardKitCardId;
-  assert.notEqual(replacement, expired);
+  assert.equal(first.entry.messageId, `message-${expired}`);
   assert.ok(first.entry.cardKitGeneration > 0);
   assert.deepEqual(calls.filter(({ cardId, sequence }) => cardId === expired && sequence)
     .map(({ op, sequence }) => [op, sequence]), [["stream", 1], ["settings", 2], ["update", 3]]);
-  const created = calls.find(({ cardId, op }) => cardId === replacement && op === "create");
-  assert.equal(created.card.config.streaming_mode, false);
-  assert.match(collectCardText(created.card.body), /开始，继续处理/);
+  assert.equal(calls.at(-1).op, "patch");
+  assert.equal(calls.at(-1).messageId, `message-${expired}`);
+  assert.match(collectCardText(calls.at(-1).card.body), /开始，继续处理/);
   assert.equal(runtime.cardKitCircuitOpenUntil, 0);
   assert.equal(runtime.cardKitCircuitLastReason, "");
   await other.write("，仍在流式输出");
   await other.flush();
   assert.equal(calls.at(-1).op, "stream");
   assert.equal(calls.at(-1).cardId, healthy);
-  first.entry.cardKitCreatedAt -= 6 * 60 * 60 * 1000;
-  await first.write("，后续输出");
-  await first.flush();
-  assert.equal(calls.at(-1).op, "update");
-  assert.equal(calls.at(-1).cardId, replacement);
-  assert.equal(calls.at(-1).sequence, 1);
+  const result = await first.write("，后续输出", { state: "completed" });
+  assert.equal(result.providerReceipt, `message-${expired}`);
+  assert.equal(calls.filter(({ op }) => op === "create").length, 2);
+  assert.equal(calls.at(-1).op, "patch");
+  assert.equal(calls.at(-1).messageId, `message-${expired}`);
   assert.match(collectCardText(calls.at(-1).card.body), /开始，继续处理，后续输出/);
 }
 
@@ -779,6 +857,36 @@ function testStreamingReasoningFixedVisualHeightZeroJitter() {
   assert.equal(reachedMax, true, "stream must reach locked maxLines");
 }
 
+async function testOpenCodeCommandHeartbeat() {
+  const rt = createRuntime();
+  rt.backend = "opencode";
+  rt.resolveChatType = () => "p2p";
+  rt.clearPendingReactionForThread = async () => {};
+  const updates = [];
+  let sent = 0;
+  rt.requireFeishuAdapter = () => ({
+    async createCardEntity() { return "card"; },
+    async sendCardByCardId() { sent++; return { data: { message_id: "original" } }; },
+    async updateCardKitCard({ card }) { updates.push(card); },
+  });
+  const now = Date.now();
+  rt.activeTurnIdByThreadId.set("task", "turn");
+  rt.activeTurnLastActivityAtByThreadId.set("task", now);
+  rt.codex = { getTurnProgress: () => ({ command: true, waitingSince: now - 65000, queued: 2 }) };
+  const base = { chatId: "chat", threadId: "task", turnId: "turn", state: "streaming" };
+  await rt.upsertAssistantReplyCard({ ...base, deferFlush: true });
+  await flushAssistantReplyCardNow(rt, base);
+  await refreshStreamingStatus(rt, now);
+  await refreshStreamingStatus(rt, now + 5000);
+  assert.equal(updates.length, 1);
+  assert.match(JSON.stringify(updates[0].header), /等待命令返回 1分05秒.*2 条引导待确认/);
+  assert.equal(rt.activeTurnLastActivityAtByThreadId.get("task"), now);
+  rt.activeTurnIdByThreadId.clear();
+  await refreshStreamingStatus(rt, now + 90000);
+  assert.equal(updates.length, 1);
+  assert.equal(sent, 1);
+}
+
 async function testUnifiedFiveBridgeCardRendering() {
   for (const backend of ["antigravity", "claude", "codex", "opencode", "chuang-os"]) {
     const runtime = createRuntime();
@@ -845,7 +953,46 @@ async function testUnifiedFiveBridgeCardRendering() {
   }
 }
 
+async function testGroupReplyProgressRespectsDeliveryMode() {
+  for (const external of [true, false]) {
+    const runtime = createRuntime();
+    const sent = [];
+    const receipts = [];
+    const adapter = {
+      async sendInteractiveCard() { sent.push("card"); return { data: { message_id: "card" } }; },
+      async patchInteractiveCard() {},
+      async sendTextMessage({ text }) { sent.push(text); return { data: { message_id: "text" } }; },
+    };
+    Object.assign(runtime, {
+      backend: "codex", resolveChatType: () => "group", requireFeishuAdapter: () => adapter,
+      progressRunKeyByThreadId: new Map(), pendingApprovalByThreadId: new Map(),
+      assistantDeltaSeenByRunKey: new Map(), async clearPendingReactionForThread() {},
+      disposeReplyRunState: (...args) => disposeReplyRunState(runtime, ...args),
+      deliveryReceipts: {
+        async recordOutboundCompletion({ providerReceipt }) { receipts.push(providerReceipt); },
+        async recordOutboundFailure() {},
+      },
+    });
+    Object.assign(runtime.config, { feishuCardKitStreaming: false, feishuGroupStreamingOutput: true });
+    const payload = { threadId: "thread", turnId: "turn", chatId: "group" };
+    runtime.pendingChatContextByThreadId.set("thread", {
+      chatId: "group", chatType: "group", isExternalGroup: external, messageId: "request",
+    });
+    runtime.activeTurnIdByThreadId.set("thread", "turn");
+    await deliverToFeishu(runtime, { type: "im.agent_reply", payload: { ...payload, text: "answer" } });
+    handleCodexMessage(runtime, {
+      method: "thread/tokenUsage/updated", params: { ...payload, tokenUsage: { totalTokens: 42 } },
+    });
+    await Promise.all(runtime.replyFlushInFlightByRunKey.values());
+    await deliverToFeishu(runtime, { type: "im.run_state", payload: { ...payload, state: "completed" } });
+    assert.deepEqual(sent, external ? ["answer"] : ["card"]);
+    assert.deepEqual(receipts, [external ? "text" : "card"]);
+    assert.equal(runtime.replyCardByRunKey.size, 0);
+  }
+}
+
 (async () => {
+  await testGroupReplyProgressRespectsDeliveryMode();
   await testCompletedSnapshotPromotesPreviousTextToProcessPanel();
   await testReplyCardsUseCapturedRequestModel();
   await testTerminalStateClosesCurrentStreamingCardAfterTurnIdMismatch();
@@ -853,7 +1000,11 @@ async function testUnifiedFiveBridgeCardRendering() {
   await testPublicReasoningSummaryAppearsInCardKitPanel();
   testAttachmentClassification();
   testCardKitCircuitBreakerRecoversAfterCooldown();
-  await testCardKitTimeoutIsLocalAndReplacesExpiredEntity();
+  testCollapsedTableStaysMarkdown();
+  await testCardKitRejectedUpdateKeepsOneMessage();
+  await testLegacyDeliveryStaysOnFirstMessage();
+  await testRejectedEditsDoNotPostAnotherCard();
+  await testCardKitTimeoutIsLocalAndPatchesOriginalMessage();
   await testCardKitAgedCutoverAndTerminalRace();
   await testCardKitContinuationFailurePreservesFinalCard();
   await testLongAnswerBetweenBodyCapAndHighThresholdStillSendsAttachment();
@@ -865,6 +1016,7 @@ async function testUnifiedFiveBridgeCardRendering() {
   testLongCompletedOutputUsesConfiguredFallbackPercent();
   testLongCompletedOutputShowsSemanticConclusion();
   testStreamingReasoningFixedVisualHeightZeroJitter();
+  await testOpenCodeCommandHeartbeat();
   await testUnifiedFiveBridgeCardRendering();
   console.log("card reply content fixtures ok");
 })().catch((error) => {

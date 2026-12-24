@@ -1241,7 +1241,7 @@ function buildModelSelectElement(codexParams, modelOptions) {
     tag: "select_static",
     placeholder: {
       tag: "plain_text",
-      content: `选择模型（当前：${formatCodexParam(codexParams?.model)}）`,
+      content: `选择模型（当前：${initialOption?.text?.content || formatCodexParam(codexParams?.model)}）`,
     },
     options,
     initial_option: initialOption?.value || undefined,
@@ -1495,9 +1495,24 @@ function buildAvailableModelLines(availableModelsResult, { limit = 10, moreHint 
   }
 
   const lines = [`共 ${models.length} 个模型：`];
+  const prefix = availableModelsResult.routePrefix;
   const display = models.slice(0, Math.max(1, limit));
-  for (const item of display) {
-    lines.push(`- \`${item.model}\``);
+  if (prefix) {
+    // Keep canonical IDs copyable for /model. Group only this bot's actual routes.
+    const gateway = prefix === "magpie" ? "Magpie" : prefix;
+    const groups = new Map([["OpenAI 官方", []], [gateway, []], ["独立直连", []]]);
+    for (const item of display) {
+      const group = item.model.startsWith("openai/") ? "OpenAI 官方"
+        : item.model.startsWith(`${prefix}/`) ? gateway : "独立直连";
+      groups.get(group).push(item);
+    }
+    for (const [title, entries] of groups) {
+      if (!entries.length) continue;
+      lines.push("", `**${title}**`);
+      for (const item of entries) lines.push(`- \`${item.model}\`${item.isDefault ? "（默认）" : ""}`);
+    }
+  } else {
+    for (const item of display) lines.push(`- \`${item.model}\``);
   }
   if (models.length > display.length) {
     lines.push(`- ... 还有 ${models.length - display.length} 个，执行 \`${moreHint}\` 查看全部`);
