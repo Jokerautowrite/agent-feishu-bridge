@@ -126,6 +126,17 @@ async function onFeishuTextEvent(runtime, event) {
     if (!commandAllowed) {
       return;
     }
+    if (runtime.backend === "opencode" && normalized.chatType === "p2p"
+      && normalized.text.trim() === "/progress") {
+      const { threadId } = runtime.getCurrentThreadContext(normalized);
+      const turnId = runtime.activeTurnIdByThreadId.get(threadId);
+      const text = runtime.settlingTurnByThreadId?.has(threadId) ? "任务已结束，正在发送结果。"
+        : turnId ? buildOpenCodeStatus(runtime, threadId, turnId)
+        : "当前会话没有飞书桥正在跟踪的任务。";
+      return runtime.sendInfoCardMessage({
+        chatId: normalized.chatId, replyToMessageId: normalized.messageId, text, kind: "progress",
+      });
+    }
     if (normalized.chatType === "p2p" && normalized.senderOpenId && privateTasks(runtime, normalized.chatId)
       && ["测试卡片", "/cardtest"].includes(normalized.text.trim())) {
       return cardFlow.preview(runtime, normalized);
@@ -183,12 +194,18 @@ async function onFeishuTextEvent(runtime, event) {
       normalized.text = `${prefix}${normalized.text}`;
     }
   }
+  // Bind a follow-up before attachment preparation and serialized operations.
+  // A turn ending while we await I/O must not turn guidance into a new task.
+  const bound = runtime.resolveThreadIdForBinding?.(bindingKey, workspaceRoot);
+  const active = bound && runtime.activeTurnIdByThreadId?.get(bound);
+  const target = active ? { threadId: bound, turnId: active } : null;
+  if (bound && runtime.settlingTurnByThreadId?.has(bound)) return guidanceUnavailable(runtime, normalized);
   return queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, () => (
-    sendWorkspaceMessage(runtime, normalized, workspaceContext, hasAttachmentPayload)
+    sendWorkspaceMessage(runtime, normalized, workspaceContext, hasAttachmentPayload, target)
   ));
 }
 
-async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspaceRoot }, hasAttachmentPayload) {
+async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspaceRoot }, hasAttachmentPayload, target) {
   const isImageMessage = normalized.command === "image_message"
     || (Array.isArray(normalized.attachments)
       && normalized.attachments.some((attachment) => attachment?.kind === "image"));
@@ -226,7 +243,8 @@ async function sendWorkspaceMessage(runtime, normalized, { bindingKey, workspace
     autoSelectThread: true,
   });
 
-  const message = { bindingKey, workspaceRoot, normalized, threadId };
+  if (target && target.threadId !== threadId) return guidanceUnavailable(runtime, normalized);
+  const message = { bindingKey, workspaceRoot, normalized, threadId, target };
   if (!threadId) return startWorkspaceTurn(runtime, message);
   return queueThreadMessageOperation(runtime, threadId, () => followUpOrStartTurn(runtime, message));
 }
@@ -235,13 +253,16 @@ async function followUpOrStartTurn(runtime, message) {
   const { threadId, normalized } = message;
   const activeTurnId = runtime.activeTurnIdByThreadId.get(threadId);
   const settling = runtime.settlingTurnByThreadId?.has(threadId);
-  if (activeTurnId || settling || runtime.threadFollowUps?.has(threadId)) {
-    if (!settling && runtime.interactions?.hasWaiting(threadId, activeTurnId)) {
+  if (settling || (message.target && message.target.turnId !== activeTurnId)) {
+    return guidanceUnavailable(runtime, normalized);
+  }
+  if (activeTurnId) {
+    if (runtime.interactions?.hasWaiting(threadId, activeTurnId)) {
       await runtime.sendInfoCardMessage({ chatId: normalized.chatId, replyToMessageId: normalized.messageId,
         text: "本轮正在等交互结果，请使用原卡片，或发送 /stop 结束任务。" });
       return;
     }
-    if (!settling && runtime.pendingApprovalByThreadId.has(threadId)) {
+    if (runtime.pendingApprovalByThreadId.has(threadId)) {
       const prompted = await runtime.sendApprovalPrompt({
         threadId,
         normalized,
@@ -258,13 +279,8 @@ async function followUpOrStartTurn(runtime, message) {
       return;
     }
     if (runtime.config.activeTurnFollowUpMode === "steer") {
-      if (settling || runtime.threadFollowUps?.has(threadId) || typeof runtime.codex.steerTurn !== "function") {
-        return enqueueThreadFollowUp(runtime, message);
-      }
-      const result = await steerActiveTurn(runtime, { threadId, normalized });
-      if (result !== "turn-changed") return;
-      if (isThreadBusy(runtime, threadId)) return enqueueThreadFollowUp(runtime, message);
-      return startWorkspaceTurn(runtime, message, { replay: true });
+      if (typeof runtime.codex.steerTurn !== "function") return guidanceUnavailable(runtime, normalized);
+      return steerActiveTurn(runtime, { threadId, normalized });
     }
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -277,7 +293,28 @@ async function followUpOrStartTurn(runtime, message) {
   return startWorkspaceTurn(runtime, message);
 }
 
-async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normalized, threadId }, { replay = false } = {}) {
+// Keep the ledger failure path, but mark only this delivery as reported.
+// Concurrent callers can share a rejected model lookup and its Error object.
+class ReportedDispatchError extends Error {}
+
+async function reportTurnFailure(runtime, normalized, error) {
+  let sent;
+  try {
+    sent = await runtime.sendInfoCardMessage({
+      chatId: normalized.chatId,
+      replyToMessageId: normalized.messageId,
+      text: formatFailureText("处理失败", error),
+      kind: "error",
+    });
+  } catch {
+    console.warn("[codex-im] detailed failure card unavailable; using generic feedback");
+    throw error;
+  }
+  if (sent === null || sent === false) throw error;
+  throw new ReportedDispatchError(error?.message || String(error), { cause: error });
+}
+
+async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normalized, threadId }) {
   runtime.setPendingBindingContext(bindingKey, normalized);
   if (threadId) {
     runtime.setPendingThreadContext(threadId, normalized);
@@ -287,12 +324,7 @@ async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normaliz
     && normalized?.isExternalGroup === true
     && runtime.config?.externalGroupPlainText !== false;
   if (!isPlainExternalGroup) {
-    try {
-      await runtime.addPendingReaction(bindingKey, normalized.messageId);
-    } catch (error) {
-      if (!replay) throw error;
-      console.warn(`[codex-im] failed to add reaction for follow-up: ${error.message}`);
-    }
+    await runtime.addPendingReaction(bindingKey, normalized.messageId);
   }
 
   let resolvedThreadId = null;
@@ -307,7 +339,7 @@ async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normaliz
   } catch (error) {
     // ── app-server 重启瞬间，在途请求会被 'Chuang app-server socket closed'
     //    拒绝；对 socket 生命周期错误自动重试一次（等重连循环恢复再发）。
-    if (!replay && isSocketLifecycleError(error)) {
+    if (isSocketLifecycleError(error)) {
       console.warn(`[codex-im] socket 生命周期错误，2s 后重试一次: ${error.message}`);
       await runtime.clearPendingReactionForBinding(bindingKey);
       await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -321,21 +353,11 @@ async function startWorkspaceTurn(runtime, { bindingKey, workspaceRoot, normaliz
         runtime.movePendingReactionToThread(bindingKey, resolvedThreadId);
       } catch (retryError) {
         await runtime.clearPendingReactionForBinding(bindingKey);
-        await runtime.sendInfoCardMessage({
-          chatId: normalized.chatId,
-          replyToMessageId: normalized.messageId,
-          text: formatFailureText("处理失败", retryError),
-        });
-        throw retryError;
+        return reportTurnFailure(runtime, normalized, retryError);
       }
     } else {
       await runtime.clearPendingReactionForBinding(bindingKey);
-      await runtime.sendInfoCardMessage({
-        chatId: normalized.chatId,
-        replyToMessageId: normalized.messageId,
-        text: formatFailureText("处理失败", error),
-      });
-      throw error;
+      return reportTurnFailure(runtime, normalized, error);
     }
   }
 
@@ -675,58 +697,19 @@ function queueThreadMessageOperation(runtime, threadId, task) {
   return operation;
 }
 
-function isThreadBusy(runtime, threadId) {
-  return runtime.activeTurnIdByThreadId.has(threadId) || runtime.settlingTurnByThreadId?.has(threadId);
-}
-
-async function enqueueThreadFollowUp(runtime, message) {
-  const { threadId, normalized } = message;
-  const queues = runtime.threadFollowUps ||= new Map();
-  const queue = queues.get(threadId) || [];
-  queue.push(message);
-  queues.set(threadId, queue);
-  runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
-  drainThreadFollowUps(runtime, threadId);
-  if (normalized?.chatType === "group" && normalized?.isExternalGroup && runtime.config?.externalGroupPlainText !== false) {
-    return;
-  }
-  await runtime.sendInfoCardMessage({
-    chatId: normalized.chatId,
-    replyToMessageId: normalized.messageId,
-    text: "📥 已排入下一轮队列，当前任务结束后自动衔接",
-    kind: "progress",
+function guidanceUnavailable(runtime, normalized) {
+  return runtime.sendInfoCardMessage({
+    chatId: normalized.chatId, replyToMessageId: normalized.messageId, kind: "error",
+    text: "当前轮次已结束、正在收尾或暂不支持引导。这条消息没有送入，也不会在下一轮自动执行，请稍后重发。",
   });
-}
-
-function drainThreadFollowUps(runtime, threadId) {
-  const next = runtime.threadFollowUps?.get(threadId)?.[0];
-  if (!next || isThreadBusy(runtime, threadId)) return;
-  const { bindingKey, workspaceRoot } = next;
-  queueWorkspaceThreadOperation(runtime, bindingKey, workspaceRoot, () => (
-    queueThreadMessageOperation(runtime, threadId, async () => {
-      const queue = runtime.threadFollowUps?.get(threadId);
-      if (queue?.[0] !== next || isThreadBusy(runtime, threadId)) return;
-      queue.shift();
-      if (!queue.length) runtime.threadFollowUps.delete(threadId);
-      try {
-        await startWorkspaceTurn(runtime, next, { replay: true });
-      } catch (error) {
-        // Submission may have reached the backend. Never retry a dequeued message blindly.
-        console.error(`[codex-im] failed to dispatch queued follow-up: ${error.message}`);
-      } finally {
-        if (!isThreadBusy(runtime, threadId) && runtime.threadFollowUps?.get(threadId)?.length) {
-          drainThreadFollowUps(runtime, threadId);
-        }
-      }
-    })
-  ));
 }
 
 async function steerActiveTurn(runtime, { threadId, normalized }) {
   const expectedTurnId = runtime.activeTurnIdByThreadId.get(threadId);
-  if (!expectedTurnId) return "turn-changed";
+  if (!expectedTurnId) return guidanceUnavailable(runtime, normalized);
+  let receipt;
   try {
-    await runtime.codex.steerTurn({
+    receipt = await runtime.codex.steerTurn({
       threadId,
       expectedTurnId,
       text: withDeliveryHint(runtime, normalized, buildGroupSteerText(normalized, runtime.config)),
@@ -734,7 +717,7 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
       clientUserMessageId: normalized.messageId,
     });
   } catch (error) {
-    if (isSteerTurnChanged(error)) return "turn-changed";
+    if (isSteerTurnChanged(error)) return guidanceUnavailable(runtime, normalized);
     console.warn(`[codex-im] turn/steer failed thread=${threadId}: ${error.message}`);
     await runtime.sendInfoCardMessage({
       chatId: normalized.chatId,
@@ -744,20 +727,44 @@ async function steerActiveTurn(runtime, { threadId, normalized }) {
     });
     return;
   }
-  runtime.deliveryReceipts?.markTurnStarted?.(normalized.messageId);
+  // Guidance has no independent run. The inbound handler closes it as no-turn.
   await runtime.sendInfoCardMessage({
     chatId: normalized.chatId,
     replyToMessageId: normalized.messageId,
-    text: buildActiveTurnSteerNotice(runtime, threadId),
+    text: runtime.backend === "opencode"
+      ? buildOpenCodeStatus(runtime, threadId, expectedTurnId, receipt?.delivery || "submitted")
+      : buildActiveTurnSteerNotice(runtime, threadId),
     kind: "progress",
   });
+}
+
+function buildOpenCodeStatus(runtime, threadId, turnId, delivery) {
+  const lines = [];
+  if (runtime.activeTurnIdByThreadId.get(threadId) === turnId) {
+    const elapsed = formatActiveTurnElapsed(runtime.activeTurnStartedAtByThreadId?.get(threadId));
+    const progress = runtime.codex.getTurnProgress?.(threadId, turnId);
+    const quiet = formatActiveTurnElapsed(runtime.activeTurnLastActivityAtByThreadId?.get(threadId));
+    const status = runtime.interactions?.hasWaiting(threadId, turnId) || runtime.pendingApprovalByThreadId?.has(threadId)
+      ? "等待你在卡片上确认"
+      : progress?.waitingSince
+        ? `等待${progress.command ? "命令" : "工具"}返回已 ${formatActiveTurnElapsed(progress.waitingSince)}`
+        : quiet ? `上次收到进展是 ${quiet}前` : "等待下一步进展";
+    lines.push(`${elapsed ? `当前任务已运行 ${elapsed}，` : ""}${status}。`);
+    if (!delivery && (progress?.queued || progress?.delivered)) {
+      lines.push(`本轮引导：${progress.delivered} 条已进入会话，${progress.queued} 条待确认。`);
+    }
+  }
+  if (delivery === "queued") lines.push("已提交本轮引导，等待接收确认。正在执行的命令不会被打断。");
+  else if (delivery === "delivered") lines.push("这条引导已进入会话，尚不代表模型已处理。");
+  else if (delivery) lines.push("引导已提交，处理状态待确认。");
+  return lines.join("\n");
 }
 
 function buildActiveTurnSteerNotice(runtime, threadId) {
   const startedAt = runtime.activeTurnStartedAtByThreadId?.get?.(threadId);
   const elapsed = formatActiveTurnElapsed(startedAt);
   const timing = elapsed ? `当前任务已运行 ${elapsed}，` : "";
-  return `${timing}已把这条消息作为“引导”实时注入当前轮次，会按新要求调整，不会重开任务。`;
+  return `${timing}已将这条消息作为“引导”提交给当前任务，模型可在下一步处理，不会另开任务。`;
 }
 
 function buildActiveTurnBusyNotice(runtime, threadId) {
@@ -846,7 +853,7 @@ function isSteerTurnChanged(error) {
   if (error?.code === "STEER_RESULT_UNKNOWN") return false;
   const message = String(error?.message || "");
   if (/timeout|timed out|abort|fetch failed|econnreset|socket closed/i.test(message)) return false;
-  return /active turn changed|no (?:longer an? |currently )?active turn|turn (?:is not (?:active|running)|(?:has )?(?:already )?(?:ended|completed))|(?:expected (?:active )?turn id|expectedTurnId).*(?:mismatch|does not match|active turn id)|session [^\s]+ is not running|session (?:has |is )?(?:already )?(?:closed|ended)/i.test(message);
+  return /turn_finished|unknown_turn|no_active_turn|active turn changed|no (?:longer an? |currently )?active turn|turn (?:is not (?:active|running)|(?:has )?(?:already )?(?:ended|completed))|(?:expected (?:active )?turn id|expectedTurnId).*(?:mismatch|does not match|active turn id)|session [^\s]+ is not running|session (?:has |is )?(?:already )?(?:closed|ended)/i.test(message);
 }
 
 function buildSteerFailureText(error) {
@@ -891,7 +898,7 @@ async function onFeishuCardAction(runtime, data) {
 }
 
 function onCodexMessage(runtime, message) {
-  eventsRuntime.handleCodexMessage(runtime, message, drainThreadFollowUps);
+  eventsRuntime.handleCodexMessage(runtime, message);
 }
 
 /**
@@ -912,6 +919,7 @@ function isSocketLifecycleError(error) {
 }
 
 module.exports = {
+  ReportedDispatchError,
   applyGroupMentionPolicy,
   checkGroupCommandAuthorization,
   enrichGroupSenderIdentity,

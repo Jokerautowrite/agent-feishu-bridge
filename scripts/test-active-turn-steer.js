@@ -5,23 +5,67 @@ const { createRequire } = require("node:module");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const { CodexRpcClient } = require("../src/infra/codex/rpc-client");
+const { CodexProviderRouter } = require("../src/infra/codex/provider-router");
 const { CodexRpcClient: ChuangRpcClient } = require("../src/infra/chuang/rpc-client");
 const { OpencodeRpcClient } = require("../src/infra/opencode/rpc-client");
 const { onFeishuTextEvent, onCodexMessage } = require("../src/app/dispatcher");
-const { handleStopCommand } = require("../src/app/codex-event-service");
+const { readConfig } = require("../src/infra/config/config");
 
 async function main() {
+  if (!process.env.AGENT_BRIDGE_ACTIVE_TURN_FOLLOW_UP_MODE && !process.env.CODEX_IM_ACTIVE_TURN_FOLLOW_UP_MODE) {
+    assert.equal(readConfig().activeTurnFollowUpMode, "steer");
+  }
   await testRpcClientBuildsTurnSteerRequest();
+  const provider = await CodexProviderRouter.prototype.steerTurn.call({
+    threadProvider: new Map([["thread", "running"]]),
+    providerForThread: () => ({ provider: "fallback" }),
+    ensureClient: async name => ({ steerTurn: () => name }),
+  }, { threadId: "thread", expectedTurnId: "turn" });
+  assert.equal(provider, "running");
   await testRunningTurnMessagesAreSerializedAsSteering();
+  await testOpenCodeProgress();
   await testRejectModeKeepsLegacyBusyMessage();
-  await testClaudeFollowUpsWaitForTerminalDelivery();
+  await testNeverQueuesDuringSettlement();
   await testClaudeTerminalWaitsForProcessClose();
   await testNativeSteerRaces();
   await testUnknownSteerResultIsNotReplayed();
   await testChuangGuidanceAttachments();
-  await testStopCancelsFollowUpsWithoutTerminal();
-  await testFailedFollowUpDoesNotStrandQueue();
+  await testTurnChangedDuringPreparation();
+  await testUnconsumedGuidance();
   console.log("active turn steer fixtures ok");
+}
+
+async function testOpenCodeProgress() {
+  const cards = [];
+  let steers = 0;
+  const runtime = createRuntime({
+    steerTurn: async () => ({ delivery: ++steers === 1 ? "queued" : "delivered" }),
+    sendInfoCardMessage: async payload => cards.push(payload.text),
+  });
+  runtime.backend = "opencode";
+  runtime.deliveryReceipts = { markTurnStarted: () => assert.fail("steers and status are not new runs") };
+  runtime.setChatType = () => {};
+  runtime.getCurrentThreadContext = () => ({ threadId: "thread-1" });
+  runtime.codex.getTurnProgress = () => ({
+    waitingSince: Date.now() - 65000, command: true, delivered: 0, queued: 1,
+  });
+  const send = text => {
+    const event = buildTextEvent(`msg-${cards.length}`, text);
+    event.message.chat_type = "p2p";
+    return onFeishuTextEvent(runtime, event);
+  };
+  await send("follow up");
+  assert.match(cards[0], /等待命令返回已 1 分.*\n.*已提交本轮引导/);
+  assert.doesNotMatch(cards[0], /实时注入/);
+  await send("/progress");
+  assert.match(cards[1], /1 条待确认/);
+  assert.equal(steers, 1);
+  await send("next");
+  assert.match(cards[2], /已进入会话/);
+  runtime.activeTurnIdByThreadId.clear();
+  await send("/progress");
+  assert.match(cards[3], /没有.*任务/);
+  assert.equal(steers, 2);
 }
 
 async function testRpcClientBuildsTurnSteerRequest() {
@@ -110,25 +154,18 @@ async function testRejectModeKeepsLegacyBusyMessage() {
   assert.match(cards[0].text, /当前线程还有任务在运行/);
 }
 
-async function testClaudeFollowUpsWaitForTerminalDelivery() {
-  const { runtime, starts, cards, terminal, settleDelivery } = createQueueFixture();
+async function testNeverQueuesDuringSettlement() {
+  const { runtime, starts, cards, terminal, settleDelivery } = createTurnFixture();
   delete runtime.codex.steerTurn;
   await onFeishuTextEvent(runtime, buildTextEvent("one", "first follow-up"));
   terminal("turn-1");
   await onFeishuTextEvent(runtime, buildTextEvent("two", "second follow-up"));
   assert.deepEqual(starts, [], "terminal delivery still owns the old turn context");
-  assert.ok(cards.every((card) => card.text.includes("已排入下一轮队列")));
-
+  assert.ok(cards.every(card => card.text.includes("不会在下一轮自动执行")));
   settleDelivery();
   await nextTick();
-  assert.deepEqual(starts, ["one"]);
-  terminal("turn-1"); // late duplicate must not release the new turn
-  await nextTick();
-  assert.deepEqual(starts, ["one"]);
-  terminal("turn-one", "turn/failed");
-  await nextTick();
-  assert.deepEqual(starts, ["one", "two"]);
-  assert.equal(runtime.threadFollowUps.size, 0);
+  assert.deepEqual(starts, []);
+  assert.equal(runtime.threadFollowUps, undefined);
 }
 
 async function testClaudeTerminalWaitsForProcessClose() {
@@ -152,7 +189,7 @@ async function testClaudeTerminalWaitsForProcessClose() {
       } };
     },
   }, { filename });
-  const { runtime, settleDelivery } = createQueueFixture();
+  const { runtime, settleDelivery } = createTurnFixture();
   const backend = new module.exports.ClaudeRpcClient({ command: execPath, ccSwitchModels: [] });
   backend.loadCcSwitchModels = async () => [];
   backend.contextWindowForModel = async () => 0;
@@ -173,6 +210,8 @@ async function testClaudeTerminalWaitsForProcessClose() {
   assert.equal(calls.length, 1, "a result event is not a process exit");
   children[0].emit("close", 1);
   await nextTick();
+  assert.equal(calls.length, 1, "no replay on close");
+  await onFeishuTextEvent(runtime, buildTextEvent("new", "fresh"));
   assert.equal(calls.length, 2);
   assert.equal(calls[1][calls[1].indexOf("--resume") + 1], "fixture-session");
 
@@ -184,6 +223,8 @@ async function testClaudeTerminalWaitsForProcessClose() {
   children[1].emit("close", null);
   await interrupt;
   await nextTick();
+  assert.equal(calls.length, 2, "no replay after interrupt");
+  await onFeishuTextEvent(runtime, buildTextEvent("fresh", "fresh"));
   assert.equal(calls.length, 3);
   children[2].emit("close", 0);
   await nextTick();
@@ -191,7 +232,7 @@ async function testClaudeTerminalWaitsForProcessClose() {
 
 async function testNativeSteerRaces() {
   for (const name of ["opencode", "chuang"]) {
-    const { runtime, starts, cards, terminal, settleDelivery } = createQueueFixture();
+    const { runtime, starts, cards, terminal, settleDelivery } = createTurnFixture();
     const backend = name === "opencode" ? new OpencodeRpcClient({}) : new ChuangRpcClient({});
     if (name === "opencode") backend.running.set("thread-1", { turnId: "already-next" });
     else backend.sendRequestProtected = async () => { throw new Error("turn has already ended"); };
@@ -201,13 +242,13 @@ async function testNativeSteerRaces() {
     };
     await onFeishuTextEvent(runtime, buildTextEvent(name, "follow-up"));
     assert.deepEqual(starts, []);
-    assert.match(cards[0].text, /已排入下一轮队列/);
+    assert.match(cards[0].text, /不会在下一轮自动执行/);
     settleDelivery();
     await nextTick();
-    assert.deepEqual(starts, [name]);
-    assert.ok(cards.every((card) => card.kind !== "error"));
+    assert.deepEqual(starts, []);
+    assert.equal(cards.length, 1);
   }
-  const { runtime, starts, terminal, settleDelivery } = createQueueFixture();
+  const { runtime, starts, terminal, settleDelivery } = createTurnFixture();
   runtime.codex.steerTurn = async () => {
     terminal("turn-1");
     settleDelivery();
@@ -215,11 +256,11 @@ async function testNativeSteerRaces() {
     throw new Error("no active turn");
   };
   await onFeishuTextEvent(runtime, buildTextEvent("idle", "start immediately"));
-  assert.deepEqual(starts, ["idle"]);
+  assert.deepEqual(starts, []);
 }
 
 async function testUnknownSteerResultIsNotReplayed() {
-  const { runtime, starts, cards, terminal, settleDelivery } = createQueueFixture();
+  const { runtime, starts, cards, terminal, settleDelivery } = createTurnFixture();
   let calls = 0;
   runtime.codex.steerTurn = async () => {
     calls++;
@@ -258,55 +299,31 @@ async function testChuangGuidanceAttachments() {
   assert.equal(fileOnly.text, '[附件]\n"/workspace/test file.txt"');
 }
 
-async function testStopCancelsFollowUpsWithoutTerminal() {
-  for (const interruptFails of [false, true]) {
-    const { runtime, starts, cards } = createQueueFixture();
-    delete runtime.codex.steerTurn;
-    runtime.getBindingContext = () => ({ bindingKey: "binding-1", workspaceRoot: "/workspace" });
-    runtime.resolveThreadIdForBinding = () => "thread-1";
-    let interrupt;
-    runtime.codex.sendRequest = async (method, params) => {
-      interrupt = { method, params, queued: runtime.threadFollowUps.has("thread-1") };
-      if (interruptFails) throw new Error("fixture interrupt failed");
-    };
-    await onFeishuTextEvent(runtime, buildTextEvent("queued-one", "first follow-up"));
-    await onFeishuTextEvent(runtime, buildTextEvent("queued-two", "second follow-up"));
-    await handleStopCommand(runtime, { chatId: "chat-1", messageId: "stop" });
-    assert.deepEqual(interrupt, {
-      method: "turn/interrupt", params: { threadId: "thread-1", turnId: "turn-1" }, queued: false,
-    });
-    assert.equal(runtime.activeTurnIdByThreadId.has("thread-1"), false);
-    assert.equal(runtime.threadFollowUps.has("thread-1"), false);
-    assert.match(cards.at(-1).text, /已同时取消 2 条排队消息/);
-    assert.match(cards.at(-1).text, interruptFails ? /停止请求未确认/ : /已发送停止请求/);
-    await onFeishuTextEvent(runtime, buildTextEvent("recovered", "start after stop"));
-    assert.deepEqual(starts, ["recovered"]);
-  }
-}
-
-async function testFailedFollowUpDoesNotStrandQueue() {
-  const { runtime, starts, cards, terminal, settleDelivery } = createQueueFixture();
-  delete runtime.codex.steerTurn;
-  const send = runtime.ensureThreadAndSendMessage;
-  const attempted = [];
-  runtime.ensureThreadAndSendMessage = async (message) => {
-    attempted.push(message.normalized.messageId);
-    if (message.normalized.messageId === "failed") throw new Error("fixture send failed");
-    return send(message);
+async function testTurnChangedDuringPreparation() {
+  const { runtime, starts, cards } = createTurnFixture();
+  runtime.resolveThreadIdForBinding = () => "thread-1";
+  runtime.resolveWorkspaceThreadState = async () => {
+    runtime.activeTurnIdByThreadId.clear();
+    return { threadId: "thread-1" };
   };
-  runtime.clearPendingReactionForBinding = async () => {};
-  await onFeishuTextEvent(runtime, buildTextEvent("failed", "first follow-up"));
-  await onFeishuTextEvent(runtime, buildTextEvent("next", "second follow-up"));
-  terminal("turn-1");
-  settleDelivery();
-  await nextTick();
-  assert.deepEqual(attempted, ["failed", "next"]);
-  assert.deepEqual(starts, ["next"]);
-  assert.equal(runtime.threadFollowUps.size, 0);
-  assert.ok(cards.some((card) => card.replyToMessageId === "failed" && /处理失败/.test(card.text)));
+  await onFeishuTextEvent(runtime, buildTextEvent("slow", "guidance"));
+  assert.deepEqual(starts, []);
+  assert.match(cards[0].text, /不会在下一轮自动执行/);
 }
 
-function createQueueFixture() {
+async function testUnconsumedGuidance() {
+  const { runtime, cards } = createTurnFixture();
+  runtime.pendingChatContextByThreadId.set("thread-1", { chatId: "chat", messageId: "root" });
+  for (const turnId of ["stale", "turn-1"]) {
+    onCodexMessage(runtime, { method: "turn/guidanceUnconsumed",
+      params: { threadId: "thread-1", turnId, items: ["private-note"] } });
+  }
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].text, /1 条引导/);
+  assert.doesNotMatch(cards[0].text, /private-note/);
+}
+
+function createTurnFixture() {
   const threadId = "thread-1";
   const starts = [];
   const cards = [];
